@@ -57,6 +57,13 @@ BEGIN
     RAISE EXCEPTION 'STALE_VERSION_ACCEPTED';
   EXCEPTION WHEN serialization_failure THEN NULL; END;
   IF EXISTS(SELECT FROM flow_event_receipts WHERE event_id=evt_id::text) THEN RAISE EXCEPTION 'ORPHAN_RECEIPT'; END IF;
+  BEGIN
+    PERFORM commit_flow_transition(current_graph,expected,jsonb_set(pending,'{lease,owner}','"stale-worker"'));
+    RAISE EXCEPTION 'STALE_OWNER_WROTE';
+  EXCEPTION WHEN raise_exception THEN IF SQLERRM<>'FLOW_LEASE_LOST' THEN RAISE; END IF; END;
+  IF (SELECT lock_version FROM flow_instances WHERE id=flow_id)<>expected
+    OR EXISTS(SELECT FROM flow_event_receipts WHERE event_id=evt_id::text)
+    THEN RAISE EXCEPTION 'FAILED_COMMIT_MUTATED_GRAPH'; END IF;
   PERFORM commit_flow_transition(current_graph,expected,pending);
   IF NOT EXISTS(SELECT FROM flow_event_receipts WHERE event_id=evt_id::text) OR
     NOT EXISTS(SELECT FROM workflow_dead_letters WHERE id=dl AND status='RESOLVED') OR
@@ -108,6 +115,71 @@ BEGIN
   END LOOP;
   IF NOT EXISTS(SELECT FROM notifications WHERE id=invalid_msg AND status='DEAD_LETTER' AND delivered_at IS NULL)
     OR (evidence->>'dead')::integer<>1 THEN RAISE EXCEPTION 'INBOX_TENANT_BOUNDARY'; END IF;
+  -- A provider outage represented by an inactive inbox must be recoverable.
+  UPDATE users SET is_active=false WHERE id=customer;
+  INSERT INTO notifications(tenant_id,user_id,channel,title,body,idempotency_key)
+    VALUES(tid,customer,'in_app','Retry','Inactive account','inactive-msg') RETURNING id INTO msg;
+  FOR idx IN 1..3 LOOP
+    UPDATE notifications SET next_attempt_at=now() WHERE id=msg;
+    evidence:=dispatch_sandbox_notifications(10);
+    IF idx<3 THEN
+      IF (evidence->>'retrying')::integer<>1 OR NOT EXISTS(SELECT FROM notifications WHERE id=msg
+        AND attempts=idx AND next_attempt_at>now() AND status='RETRYING') THEN RAISE EXCEPTION 'RETRY_NOT_SCHEDULED'; END IF;
+      PERFORM dispatch_sandbox_notifications(10);
+      IF (SELECT attempts FROM notifications WHERE id=msg)<>idx THEN RAISE EXCEPTION 'INBOX_BACKOFF_SKIPPED'; END IF;
+    END IF;
+  END LOOP;
+  SELECT id INTO STRICT dl FROM workflow_dead_letters WHERE payload->>'notification_id'=msg::text AND status='OPEN';
+  UPDATE users SET is_active=true WHERE id=customer;
+  PERFORM recover_execution_failure(dl,operator_id,'Inbox restored');
+  IF NOT EXISTS(SELECT FROM workflow_dead_letters WHERE id=dl AND status='REPLAYING')
+    OR NOT EXISTS(SELECT FROM incident_evidence ie WHERE ie.evidence->>'dead_letter_id'=dl::text AND state='OPEN')
+    THEN RAISE EXCEPTION 'PREMATURE_REPLAY_SUCCESS'; END IF;
+  PERFORM dispatch_sandbox_notifications(10);
+  PERFORM dispatch_sandbox_notifications(10);
+  IF NOT EXISTS(SELECT FROM workflow_dead_letters WHERE id=dl AND status='RESOLVED')
+    OR NOT EXISTS(SELECT FROM notifications WHERE id=msg AND status='DELIVERED' AND attempts=1)
+    OR (SELECT count(*) FROM system_events WHERE dedup_key='notification.delivered:'||msg)<>1
+    THEN RAISE EXCEPTION 'INBOX_REPLAY_INCOMPLETE'; END IF;
+
+  -- Simulate a dependency failing three times, then a repaired booking event.
+  INSERT INTO system_events(tenant_id,event_type,payload,source,created_by,correlation_id)
+    VALUES(tid,'booking.confirmed','{}','test','test',trace) RETURNING id INTO evt_id;
+  FOR idx IN 1..3 LOOP
+    UPDATE system_events SET orchestration_due=now() WHERE id=evt_id;
+    SELECT * INTO STRICT first_delivery FROM claim_booking_events(1);
+    outcome:=finish_booking_event(evt_id,first_delivery.orchestration_lease,'RETRY');
+    IF outcome IS DISTINCT FROM (CASE WHEN idx<3 THEN 'RETRYING' ELSE 'DEAD_LETTER' END)
+      THEN RAISE EXCEPTION 'EVENT_ATTEMPT_BUDGET'; END IF;
+    IF EXISTS(SELECT FROM claim_booking_events(1)) THEN RAISE EXCEPTION 'EVENT_RETRY_TOO_EARLY'; END IF;
+  END LOOP;
+  SELECT id INTO STRICT dl FROM workflow_dead_letters WHERE event_id=evt_id AND failure_class='EVENT_DELIVERY' AND attempts=3;
+  IF finish_booking_event(evt_id,first_delivery.orchestration_lease,'OK')<>'LEASE_LOST' THEN RAISE EXCEPTION 'STALE_EVENT_SUCCEEDED'; END IF;
+  PERFORM recover_execution_failure(dl,operator_id,'Event dependency restored');
+  SELECT * INTO STRICT second_delivery FROM claim_booking_events(1);
+  IF second_delivery.orchestration_attempts<>1 OR second_delivery.orchestration_lease=first_delivery.orchestration_lease
+    THEN RAISE EXCEPTION 'EVENT_REPLAY_LEASE'; END IF;
+  PERFORM finish_booking_event(evt_id,second_delivery.orchestration_lease,'OK');
+  IF NOT EXISTS(SELECT FROM workflow_dead_letters WHERE id=dl AND status='RESOLVED')
+    OR NOT EXISTS(SELECT FROM incident_evidence ie WHERE ie.evidence->>'dead_letter_id'=dl::text AND state='RESOLVED')
+    THEN RAISE EXCEPTION 'RECOVERED_EVENT_LEFT_INCIDENT'; END IF;
+
+  -- A worker that repeatedly dies without reporting a failure must not run forever.
+  flow_id:=gen_random_uuid();
+  task_id:=gen_random_uuid();
+  current_graph:=current_graph||jsonb_build_object('id',flow_id,'workflowId','crashes','version',2,
+    'steps',jsonb_build_array(jsonb_build_object('id',task_id,'nodeId','notify_provider',
+      'attempt',1,'idempotencyKey','test:'||task_id,'status','READY')));
+  PERFORM commit_flow_transition(current_graph,NULL,'{}');
+  FOR idx IN 1..3 LOOP
+    SELECT * INTO STRICT task FROM claim_ready_flow_steps('crash-'||idx,1);
+    IF task.attempt<>idx OR task.id<>task_id THEN RAISE EXCEPTION 'CRASH_ATTEMPT_COUNTER'; END IF;
+    UPDATE flow_step_instances SET lease_expires_at=now()-interval '1 minute' WHERE id=task_id;
+  END LOOP;
+  IF EXISTS(SELECT FROM claim_ready_flow_steps('exhausted',1)) THEN RAISE EXCEPTION 'CRASH_BUDGET_IGNORED'; END IF;
+  IF NOT EXISTS(SELECT FROM workflow_dead_letters WHERE step_instance_id=task_id AND failure_class='LEASE_EXHAUSTED')
+    OR NOT EXISTS(SELECT FROM flow_instances WHERE id=flow_id AND status='FAILED')
+    THEN RAISE EXCEPTION 'CRASH_EXHAUSTION_NOT_ESCALATED'; END IF;
   IF (request_agent_action(NULL,tid,'unknown',operator_id,trace,'unknown-example')).risk_class<>'FORBIDDEN' THEN
     RAISE EXCEPTION 'UNCLASSIFIED_AGENT_ACTION'; END IF;
 END $$;

@@ -159,6 +159,10 @@ BEGIN
     OR proof->>'amount' IS DISTINCT FROM pay.amount_cents::text OR nullif(proof->>'id','') IS NULL
     OR pay.expected_amount IS DISTINCT FROM pay.amount_cents THEN RAISE EXCEPTION 'PAYMENT_BINDING_MISMATCH'; END IF;
   IF pay.status::text='successful' THEN
+    -- A second verified transaction cannot be acknowledged as a replay of the first.
+    IF pay.sandbox_transaction_id IS DISTINCT FROM (proof->>'id') THEN
+      RAISE EXCEPTION 'TRANSACTION_BINDING_MISMATCH';
+    END IF;
     UPDATE provider_events SET status='PROCESSED',processed_at=COALESCE(processed_at,now()),error_message=NULL WHERE id=event_row.id;
     RETURN jsonb_build_object('cached',true,'payment_state',book.payment_state,'booking_state',book.booking_state,
       'fulfillment_state',book.fulfillment_state,'settlement_state',book.settlement_state,'recovery_state',book.recovery_state);
@@ -255,6 +259,30 @@ BEGIN
   IF NOT EXISTS(SELECT FROM payments WHERE id=target_payment_id AND purpose='TIP') THEN RAISE EXCEPTION 'TIP_REQUIRED'; END IF;
   RETURN process_verified_payment(target_payment_id,target_provider_event_id,target_correlation_id);
 END $$;
+
+-- The fulfillment contract allows a customer to dispute a provider's no-show decision.
+CREATE OR REPLACE FUNCTION validate_booking_status_transition()
+RETURNS trigger LANGUAGE plpgsql SET search_path=public AS $$
+BEGIN
+  IF TG_OP = 'INSERT' OR OLD.status = NEW.status THEN RETURN NEW; END IF;
+  IF NOT (
+    (OLD.status::text = 'held' AND NEW.status::text IN ('awaiting_payment','confirmed','expired','cancelled')) OR
+    (OLD.status::text = 'pending' AND NEW.status::text IN ('held','awaiting_payment','cancelled')) OR
+    (OLD.status::text = 'awaiting_payment' AND NEW.status::text IN ('paid','confirmed','expired','requires_recovery','in_progress','cancelled')) OR
+    (OLD.status::text = 'expired' AND NEW.status::text IN ('requires_recovery','cancelled')) OR
+    (OLD.status::text = 'requires_recovery' AND NEW.status::text IN ('confirmed','cancelled')) OR
+    (OLD.status::text = 'paid' AND NEW.status::text IN ('confirmed','requires_recovery','cancelled')) OR
+    (OLD.status::text = 'confirmed' AND NEW.status::text IN ('checked_in','in_progress','completed','cancelled','no_show')) OR
+    (OLD.status::text = 'checked_in' AND NEW.status::text IN ('in_progress','completed','cancelled')) OR
+    (OLD.status::text = 'in_progress' AND NEW.status::text IN ('completed','cancelled','disputed')) OR
+    (OLD.status::text IN ('completed','no_show') AND NEW.status::text = 'disputed')
+  ) THEN RAISE EXCEPTION 'Invalid booking status transition: % -> %', OLD.status, NEW.status; END IF;
+  IF NEW.status::text = 'confirmed' AND NEW.confirmed_at IS NULL THEN NEW.confirmed_at = now(); END IF;
+  IF NEW.status::text = 'completed' AND NEW.completed_at IS NULL THEN NEW.completed_at = now(); END IF;
+  IF NEW.status::text = 'cancelled' AND NEW.cancelled_at IS NULL THEN NEW.cancelled_at = now(); END IF;
+  RETURN NEW;
+END;
+$$;
 
 -- Keep the existing state machine, but apply side effects in the same transaction.
 CREATE OR REPLACE FUNCTION transition_booking_fulfillment(
@@ -395,7 +423,8 @@ BEGIN
   IF NOT EXISTS(SELECT FROM users WHERE id=target_actor AND role='super_admin' AND is_active)
     OR nullif(trim(reason),'') IS NULL OR nullif(trim(request_key),'') IS NULL THEN RAISE EXCEPTION 'OPERATOR_REQUIRED'; END IF;
   SELECT * INTO b FROM bookings WHERE id=target_booking FOR UPDATE;
-  IF NOT FOUND THEN RAISE EXCEPTION 'BOOKING_NOT_FOUND'; END IF;
+  IF NOT FOUND OR NOT EXISTS(SELECT FROM users WHERE id=target_actor AND tenant_id=b.tenant_id)
+    THEN RAISE EXCEPTION 'BOOKING_NOT_FOUND'; END IF;
   action_key:='operator:'||b.id||':'||operation||':'||target_actor||':'||request_key;
   SELECT * INTO cmd FROM operator_commands WHERE idempotency_key=action_key;
   IF FOUND THEN RETURN cmd; END IF;
@@ -508,8 +537,13 @@ BEGIN
   SELECT b0.* INTO b FROM bookings b0 JOIN refunds r0 ON r0.booking_id=b0.id WHERE r0.id=target_refund FOR UPDATE OF b0;
   SELECT * INTO r FROM refunds WHERE id=target_refund AND approval_state='APPROVED' FOR UPDATE;
   IF NOT FOUND OR r.provider_reference IS DISTINCT FROM provider_id OR provider_id IS NULL THEN RAISE EXCEPTION 'REFUND_BINDING'; END IF;
-  IF r.status IN ('REFUND_SUCCEEDED','REFUND_FAILED') THEN RETURN; END IF;
-  IF r.status<>'REFUND_PROCESSING' OR final_status NOT IN ('processed','failed') THEN RAISE EXCEPTION 'INVALID_REFUND_STATE'; END IF;
+  IF r.status IN ('REFUND_SUCCEEDED','REFUND_FAILED') THEN
+    IF (r.status='REFUND_SUCCEEDED') IS DISTINCT FROM (final_status='processed') THEN
+      RAISE EXCEPTION 'CONFLICTING_REFUND_RECEIPT';
+    END IF;
+    RETURN;
+  END IF;
+  IF r.status<>'REFUND_PROCESSING' OR final_status IS NULL OR final_status NOT IN ('processed','failed') THEN RAISE EXCEPTION 'INVALID_REFUND_STATE'; END IF;
   IF final_status='failed' THEN
     UPDATE refunds SET status='REFUND_FAILED',updated_at=now() WHERE id=r.id;
     UPDATE bookings SET refund_state='FAILED',settlement_state='HELD',risk_state='HELD' WHERE id=b.id;
@@ -547,7 +581,13 @@ BEGIN
   SELECT * INTO item FROM settlements WHERE id=target_settlement_id FOR UPDATE;
   SELECT * INTO attempt FROM settlement_attempts WHERE settlement_id=target_settlement_id AND attempt_number=target_attempt_number FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'SETTLEMENT_ATTEMPT_NOT_FOUND'; END IF;
-  IF attempt.state IN ('SUCCEEDED','FAILED') THEN RETURN item; END IF;
+  IF attempt.state IN ('SUCCEEDED','FAILED') THEN
+    IF attempt.provider_reference IS DISTINCT FROM target_provider_reference
+      OR (attempt.state='SUCCEEDED') IS DISTINCT FROM target_succeeded THEN
+      RAISE EXCEPTION 'CONFLICTING_TRANSFER_RECEIPT';
+    END IF;
+    RETURN item;
+  END IF;
   IF item.provider_reference IS DISTINCT FROM target_provider_reference OR item.attempts<>target_attempt_number
     OR item.status<>'PROCESSING' THEN RAISE EXCEPTION 'SETTLEMENT_BINDING'; END IF;
   UPDATE settlement_attempts SET state=CASE WHEN target_succeeded THEN 'SUCCEEDED' ELSE 'FAILED' END,
