@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { Operations } from './Operations';
 import { AppShell } from '../../components/shells';
 import { Alert, Button, Card as SurfaceCard, PageHeader, Skeleton, StatCard } from '../../components/ui';
 
@@ -63,14 +64,15 @@ export default function AdminDashboardPage() {
   const [failedEvents, setFailedEvents] = useState<any[]>([]);
   const [flowRuntime, setFlowRuntime] = useState<{ flow_status?: Record<string, number>; recent_flows?: any[] }>({});
   const [error, setError] = useState('');
+  const [revision,setRevision] = useState(0);
+  const [local,setLocal] = useState(false);
 
   async function load(refresh = false) {
-    const token = window.localStorage.getItem('kajola_access_token');
-    const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+    try {
     const [dashboardRes, eventsRes, runtimeRes] = await Promise.all([
-      fetch(`/api/admin/dashboard${refresh ? '?refresh=true' : ''}`, { headers }),
-      fetch('/api/admin/events?status=failed', { headers }),
-      fetch('/api/operator/runtime', { headers })
+      fetch(`/api/admin/dashboard${refresh ? '?refresh=true' : ''}`),
+      fetch('/api/admin/events?status=failed'),
+      fetch('/api/operator/runtime')
     ]);
     const dashboardData = await dashboardRes.json();
     const eventsData = await eventsRes.json();
@@ -79,29 +81,33 @@ export default function AdminDashboardPage() {
       setError(dashboardData.error ?? 'Unable to load dashboard');
       return;
     }
-    setDashboard(dashboardData.dashboard);
+    setLocal(!!dashboardData.local);
+    setRevision(previous=>previous+1);
+    setDashboard(dashboardData.dashboard ?? null);
     setFailedEvents(eventsData.events ?? []);
     if (runtimeRes.ok) setFlowRuntime(runtimeData);
     setError('');
+    } catch { setError('Could not refresh operations. Check your connection.'); }
   }
 
   async function retryEvent(eventId: string) {
-    const token = window.localStorage.getItem('kajola_access_token');
-    await fetch('/api/admin/events/retry', {
+    const response = await fetch('/api/admin/events/retry', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ event_id: eventId })
-    });
+    }).catch(()=>null);
+    if (!response?.ok) { setError('Event retry failed. Review the event before retrying.'); return; }
     await load(true);
   }
 
   useEffect(() => {
-    load();
+    const initial = window.setTimeout(() => void load(), 0);
     const id = window.setInterval(() => load(), 30000);
-    return () => window.clearInterval(id);
+    return () => { window.clearTimeout(initial); window.clearInterval(id); };
   }, []);
 
-  if (error) return <AppShell persona="admin"><Alert tone="error">{error}</Alert></AppShell>;
+  if (error) return <AppShell persona="admin"><Alert tone="error">{error}</Alert><Button onClick={()=>load(true)}>Retry</Button></AppShell>;
+  if (local) return <AppShell persona="admin"><PageHeader eyebrow="Local simulation" title="Operator dashboard" action={<Button onClick={()=>load(true)}>Refresh</Button>} /><Operations refresh={revision} /></AppShell>;
   if (!dashboard) return <AppShell persona="admin"><Skeleton count={5} /></AppShell>;
 
   const maxFunnel = Math.max(dashboard.conversion_funnel.views, 1);
@@ -120,6 +126,7 @@ export default function AdminDashboardPage() {
         </Section>
       ) : null}
 
+      <Operations refresh={revision} />
       <Section title="Marketplace Health"><Cards data={dashboard.marketplace_health} /></Section>
       <Section title="Supply Health"><Cards data={dashboard.supply_health} /></Section>
       <Section title="Revenue"><Cards data={dashboard.revenue} moneyKeys={['revenue_today', 'revenue_last_7_days', 'avg_booking_value']} /></Section>
