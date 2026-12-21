@@ -27,3 +27,5 @@ GRANT SELECT (id, user_id) ON artisans TO authenticated;
 REVOKE EXECUTE ON FUNCTION mark_booking_paid(uuid), mark_booking_confirmed(uuid),
   emit_system_event(uuid,text,jsonb,text,text,text,uuid) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION emit_system_event(uuid,text,jsonb,text,text,text,uuid) TO service_role;
+
+INSERT INTO runtime_schema_versions(version) VALUES ('20261221213812_certification_invariants') ON CONFLICT DO NOTHING;

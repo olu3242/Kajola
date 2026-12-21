@@ -5,6 +5,8 @@ const appEnvironment = process.env.APP_ENV?.trim().toLowerCase();
 const productionLike = appEnvironment === 'production' || process.env.NODE_ENV === 'production';
 
 function resolveRuntimeMode(): KajolaRuntimeMode {
+  if (process.env.VERCEL_ENV === 'production') return 'production';
+  if (process.env.VERCEL_ENV === 'preview') return 'sandbox';
   if (requestedMode === 'local' || requestedMode === 'test' || requestedMode === 'sandbox' || requestedMode === 'production') {
     return requestedMode;
   }

@@ -6,7 +6,7 @@ import { workerIdentity } from '../internal/flow-worker/identity';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const requiredSchemaVersion = '20261221030000_execution_recovery';
+const requiredSchemaVersion = '20261221213812_certification_invariants';
 
 async function authorized(req: NextRequest) {
   const probeToken = process.env.READINESS_PROBE_TOKEN;
