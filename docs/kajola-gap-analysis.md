@@ -1,5 +1,7 @@
 # Kajola current state, future state and gap analysis
 
+> This is the pre-integration assessment. The [B01–B30 register](certification/b01-b30/report.md) tracks subsequent fixes, evidence and remaining gaps.
+
 **21 December 2026 · Marketplace release decision · Lagos, Nigeria**
 
 **Recommendation — keep the paid pilot on hold.** Kajola can demonstrate a booking locally. The next milestone is to prove that a new provider can publish a service, a new customer can book and pay for it, and the provider can receive the correct amount. Three breaks in that journey are already visible. A signed-out provider can get stuck at login, the web app and Supabase disagree on how to reserve a slot, and a confirmed booking is rejected when the customer tries to pay the balance.

@@ -55,7 +55,7 @@ The first full browser run exposed two local regressions (balance payments being
 
 ## Database and performance evidence
 
-The live harness is `scripts/certification/r2-concurrency.mjs`; the database verification fixture is `tests/integration/r2_transaction_safety.sql`.
+The historical command `scripts/certification/r2-concurrency.mjs` now runs isolated PostgreSQL races on independent slots. See the [B01–B30 report](../b01-b30/report.md) for current evidence. The database verification fixture is `tests/integration/r2_transaction_safety.sql`.
 
 Live p50/p95/p99 latency, database lock wait, timeout rate, and exact PostgreSQL winner/rejection counts are `BLOCKED_EXTERNAL`. Local in-process races are useful regression evidence but are intentionally not reported as database performance evidence.
 

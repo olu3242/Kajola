@@ -1,5 +1,7 @@
 # Launch validation
 
+For the current release decisions and reproduction steps, see the [integration evidence register](certification/b01-b30/report.md). The checklist below preserves the earlier assessment.
+
 Kajola is currently approved for local controlled validation, not production launch.
 
 Required release gates:

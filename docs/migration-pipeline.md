@@ -31,8 +31,8 @@ Required GitHub secrets:
 - `SUPABASE_ACCESS_TOKEN`
 - `STAGING_SUPABASE_PROJECT_REF`
 - `STAGING_SUPABASE_DB_PASSWORD`
-- `PROD_SUPABASE_PROJECT_REF`
-- `PROD_SUPABASE_DB_PASSWORD`
+
+Set the approved staging reference independently in the staging environment variable `KAJOLA_APPROVED_STAGE_REF`. Supply a verified existing restore point as the manual dispatch input. Neither step authorizes a production deployment.
 
 ## Rollback
 - Prefer forward-fix migrations.

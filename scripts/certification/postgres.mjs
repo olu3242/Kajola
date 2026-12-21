@@ -55,11 +55,15 @@ try {
   for (const file of base) apply('kajola',file);
   console.log('Baseline migration replay:',base.length);
   if(!requested.length) {
+    // Preserve a baseline record across the dump, restore and forward upgrade.
+    const sentinel = sql('kajola', "INSERT INTO tenants(name,slug) VALUES('Restore fixture','restore-fixture') RETURNING id;");
     const backup = join(dir,'baseline.dump');
     run('pg_dump',['-Fc','-f',backup,'kajola']);
     sql('postgres','CREATE DATABASE upgraded;');
     run('pg_restore',['--exit-on-error','-d','upgraded',backup]);
     for(const file of forward) apply('upgraded',file);
+    assert.equal(sql('upgraded', "SELECT id FROM tenants WHERE slug='restore-fixture' AND name='Restore fixture';"),sentinel);
+    assert.match(sentinel,/^[0-9a-f-]{36}$/);
   }
   for(const file of forward) apply('kajola',file);
   if(!requested.length) {

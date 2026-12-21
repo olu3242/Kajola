@@ -2,9 +2,17 @@ import { NextRequest, NextResponse } from 'next/server';
 import { edgeHeaders } from './lib/edge-headers';
 import { getRuntimeUser } from './lib/server-auth';
 import { loginDestination, mayVisit } from './lib/navigation';
+import { workerIdentity } from './app/api/internal/flow-worker/identity';
 
 export async function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
+  // Keep health available for revision checks. A Preview must never contact
+  // an unapproved DB, even to refresh a cookie or authorize a readiness probe.
+  if (process.env.VERCEL_ENV === 'preview' && pathname !== '/api/health' && !workerIdentity()) {
+    return NextResponse.json({ code: 'STAGE_UNVERIFIED', error: 'Staging is not configured.' },
+      { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  }
+  if (pathname.startsWith('/api/')) return NextResponse.next();
   const isAuthRoute = pathname === '/auth/login' || pathname === '/auth/signup';
   // Refresh only an existing HTTP-only session. API authorization still checks
   // the active database actor on every call.
@@ -41,6 +49,6 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/artisan/:path*', '/dashboard/:path*', '/booking/:path*', '/payment/:path*',
+  matcher: ['/api/:path*', '/artisan/:path*', '/dashboard/:path*', '/booking/:path*', '/payment/:path*',
     '/admin/:path*', '/owner/:path*', '/auth/login', '/auth/signup'],
 };
