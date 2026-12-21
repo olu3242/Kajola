@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { edgeHeaders } from './lib/edge-headers';
 import { getRuntimeUser } from './lib/server-auth';
 import { loginDestination, mayVisit } from './lib/navigation';
 
@@ -14,7 +15,7 @@ export async function proxy(request: NextRequest) {
       const current = JSON.parse(cookie);
       if (current.refresh_token && current.refresh_at <= Date.now()) {
         const result = await fetch(`${process.env.SUPABASE_FUNCTIONS_URL}/auth/refresh`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+          method: 'POST', headers: edgeHeaders(), cache: 'no-store', redirect: 'error',
           signal: AbortSignal.timeout(4000), body: JSON.stringify({ refresh_token: current.refresh_token }),
         });
         if (result.ok) {

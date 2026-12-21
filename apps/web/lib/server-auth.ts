@@ -1,4 +1,5 @@
 import { NextRequest } from 'next/server';
+import { edgeHeaders } from './edge-headers';
 import { isLocalMode } from './local-mode';
 import { getSessionUser } from './session';
 
@@ -19,7 +20,7 @@ export async function getRuntimeUser(req: NextRequest): Promise<RuntimeUser | nu
   if (!token || !url) return null;
   try {
     const result = await fetch(`${url}/auth/session`, {
-      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      method: 'POST', headers: edgeHeaders(token), redirect: 'error',
       body: '{}', cache: 'no-store', signal: AbortSignal.timeout(4000),
     });
     if (!result.ok) return null;

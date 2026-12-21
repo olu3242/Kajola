@@ -122,6 +122,8 @@ export default function BookingDetailPage() {
   const canCancel    = ['held', 'awaiting_payment', 'confirmed'].includes(booking.status);
   const isCompleted  = booking.status === 'completed';
   const depositPaid  = !!booking.deposit_paid_at;
+  const tipEligible = booking.balance_due_kobo === 0 && booking.payment_status === 'paid' &&
+    !['QUEUED', 'PROCESSING', 'SETTLED', 'REVERSED', 'HELD'].includes(booking.settlement_status?.toUpperCase() ?? '');
 
   return (
     <main style={{ padding: 32, fontFamily: 'system-ui, sans-serif', maxWidth: 700, margin: '0 auto' }}>
@@ -185,7 +187,8 @@ export default function BookingDetailPage() {
             <button onClick={() => { setTipKobo(null); setCustomTip(''); setTipSkipped(true); }} style={{ padding: '8px 16px', borderRadius: 999, border: '2px solid #D1D5DB', background: '#fff', cursor: 'pointer' }}>No tip</button>
           </div>
           <label style={{ display: 'grid', gap: 6, marginTop: 12 }}>Custom amount (₦)<input type="number" min="1" value={customTip} onChange={(event) => { setCustomTip(event.target.value); setTipKobo(null); }} placeholder="Enter amount" style={{ padding: 10, border: '1px solid #D1D5DB', borderRadius: 8 }} /></label>
-          <button onClick={submitTip} disabled={submitting} data-testid="submit-tip-btn"
+          {!tipEligible && <p role="status">{booking.balance_due_kobo ? 'Pay the remaining balance before sending a tip.' : 'Tipping is unavailable for this payment.'}</p>}
+          <button onClick={submitTip} disabled={submitting || !tipEligible} data-testid="submit-tip-btn"
             style={{ marginTop: 14, padding: '12px 20px', borderRadius: 8, border: 'none', background: '#D9922A', color: '#fff', cursor: 'pointer', fontWeight: 600 }}>
             {tipKobo || customTip ? `Send ${customTip ? `₦${Number(customTip).toLocaleString()}` : `₦${((tipKobo ?? 0) / 100).toLocaleString()}`} tip` : 'Choose a tip amount'}
           </button>

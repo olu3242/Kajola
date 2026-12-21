@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { edgeHeaders } from '../../lib/edge-headers';
 
 const FUNCTIONS_URL = process.env.SUPABASE_FUNCTIONS_URL;
 const SESSION_COOKIE = 'kajola-session';
@@ -26,17 +27,13 @@ export async function forwardToFunction(path: string, req: NextRequest) {
     return NextResponse.json({ code: 'DEPENDENCY_UNAVAILABLE', error: 'Backend service not configured' }, { status: 503 });
   }
 
-  const headers = new Headers({ 'Content-Type': 'application/json' });
-  const token = extractToken(req);
-  if (token) headers.set('authorization', `Bearer ${token}`);
-
-  // Forward webhook signature headers verbatim
-  const paystackSig = req.headers.get('x-paystack-signature');
-  if (paystackSig) headers.set('x-paystack-signature', paystackSig);
-
   try {
+    const headers = edgeHeaders(extractToken(req));
+    // Preserve provider signatures and the original request body.
+    const paystackSig = req.headers.get('x-paystack-signature');
+    if (paystackSig) headers.set('x-paystack-signature', paystackSig);
     const response = await fetch(`${FUNCTIONS_URL}/${path}`, {
-      method:  req.method,
+      method: req.method, cache: 'no-store', redirect: 'error',
       headers,
       body:    req.method === 'GET' ? undefined : await req.text(),
     });
@@ -54,14 +51,11 @@ export async function forwardToFunctionWithQuery(path: string, req: NextRequest)
 
   const url   = new URL(req.url);
   const query = url.searchParams.toString();
-  const headers = new Headers();
-  const token = extractToken(req);
-  if (token) headers.set('authorization', `Bearer ${token}`);
-
   try {
+    const headers = edgeHeaders(extractToken(req));
     const response = await fetch(
       `${FUNCTIONS_URL}/${path}${query ? `?${query}` : ''}`,
-      { method: req.method, headers }
+      { method: req.method, headers, cache: 'no-store', redirect: 'error' }
     );
     const data = await response.json().catch(() => ({ error: 'Invalid upstream response' }));
     return NextResponse.json(data, { status: response.status });

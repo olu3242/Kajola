@@ -12,11 +12,11 @@ type Booking = {
 };
 const transitions: Record<string, { label: string; next: string }[]> = {
   checked_in: [{ label: 'Start service', next: 'in_progress' }],
-  in_progress: [{ label: 'Mark complete', next: 'completed' }, { label: 'Mark no-show', next: 'no_show' }],
+  in_progress: [{ label: 'Mark complete', next: 'completed' }],
 };
 function availableTransitions(booking: Booking) {
-  if (booking.status === 'confirmed' && booking.fulfillment_state === 'SCHEDULED') return [{ label: 'Acknowledge booking', next: 'acknowledged' }, { label: 'Cancel and open recovery', next: 'cancelled' }];
-  if (booking.status === 'confirmed' && booking.fulfillment_state === 'PROVIDER_ACKNOWLEDGED') return [{ label: 'Check in customer', next: 'checked_in' }, { label: 'Mark no-show', next: 'no_show' }, { label: 'Cancel and open recovery', next: 'cancelled' }];
+  if (booking.status === 'confirmed' && booking.fulfillment_state === 'SCHEDULED') return [{ label: 'Acknowledge booking', next: 'acknowledged' }, { label: 'Cancel booking', next: 'cancelled' }];
+  if (booking.status === 'confirmed' && booking.fulfillment_state === 'PROVIDER_ACKNOWLEDGED') return [{ label: 'Check in customer', next: 'checked_in' }, { label: 'Mark no-show', next: 'no_show' }, { label: 'Cancel booking', next: 'cancelled' }];
   return transitions[booking.status] ?? [];
 }
 function statusTone(status: string) {

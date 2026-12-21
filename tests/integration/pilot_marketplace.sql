@@ -3,7 +3,7 @@ BEGIN;
 DO $$
 DECLARE
   tenant uuid; other_tenant uuid; operator_id uuid; outsider uuid; actor users;
-  provider uuid; service uuid; verification uuid; result artisans;
+  customer uuid; first_slot uuid; reservation bookings; provider uuid; service uuid; verification uuid; result artisans;
   first_start timestamptz := ((now() AT TIME ZONE 'Africa/Lagos')::date + 3 + time '09:00') AT TIME ZONE 'Africa/Lagos';
   phone_number text := '+2340000000101';
 BEGIN
@@ -22,6 +22,7 @@ BEGIN
   IF consume_pilot_otp(phone_number,'signup','test-digest') THEN RAISE EXCEPTION 'challenge replay accepted'; END IF;
   INSERT INTO pilot_invitations(tenant_id,phone,role,expires_at) VALUES (tenant,'+2340000000123','client',now()+interval '1 day');
   actor := accept_pilot_invite(tenant,'+2340000000123','Sandbox Customer','client@example.invalid');
+  customer := actor.id;
   IF NOT EXISTS (SELECT 1 FROM customer_profiles WHERE user_id=actor.id AND tenant_id=tenant) THEN RAISE EXCEPTION 'missing customer profile'; END IF;
   actor := accept_pilot_invite(tenant,phone_number,'Sandbox Provider','provider@example.invalid');
   IF actor.role<>'artisan' OR actor.tenant_id<>tenant THEN RAISE EXCEPTION 'wrong actor'; END IF;
@@ -46,7 +47,11 @@ BEGIN
   PERFORM decide_provider_verification(operator_id,provider,verification,true,NULL);
   IF (SELECT count(*) FROM system_events WHERE dedup_key='provider.verified:'||verification) <> 1 THEN RAISE EXCEPTION 'publication replay'; END IF;
   IF NOT result.verified OR (SELECT count(*) FROM list_marketplace_slots(tenant,provider,service))<>3 THEN RAISE EXCEPTION 'bad slot inventory'; END IF;
-  UPDATE booking_slots SET status='held' WHERE artisan_id=provider AND start_at=first_start;
+  SELECT id INTO first_slot FROM list_marketplace_slots(tenant,provider,service) WHERE start_at=first_start AND price_kobo=1000000;
+  IF first_slot IS NULL THEN RAISE EXCEPTION 'Missing advertised price'; END IF;
+  reservation := pilot_hold(first_slot,service,provider,customer,tenant,gen_random_uuid(),1000000);
+  IF reservation.status<>'held' OR reservation.deposit_amount_kobo<>300000 OR reservation.total_amount_kobo<>1000000
+    THEN RAISE EXCEPTION 'Fresh enrollment could not reserve quoted slot'; END IF;
   IF (SELECT count(*) FROM list_marketplace_slots(tenant,provider,service))<>1 THEN RAISE EXCEPTION 'overlap shown'; END IF;
   IF EXISTS(SELECT FROM list_marketplace_slots(other_tenant,provider,service)) THEN RAISE EXCEPTION 'cross tenant disclosure'; END IF;
   PERFORM decide_provider_verification(operator_id,provider,verification,false,'Sandbox hold');

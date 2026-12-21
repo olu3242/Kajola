@@ -14,9 +14,9 @@ async function tokens(actor: Actor) {
     access_token: await issue('access', 900), refresh_token: await issue('refresh', sessionLifetime) });
 }
 
-async function otpDigest(phone: string, purpose: string, code: string) {
+async function otpDigest(tenantId: string, phone: string, purpose: string, code: string) {
   const digest = await crypto.subtle.sign('HMAC', await sessionKey(),
-    new TextEncoder().encode(JSON.stringify(['otp', phone, purpose, code])));
+    new TextEncoder().encode(JSON.stringify(['otp', tenantId, phone, purpose, code])));
   return btoa(String.fromCharCode(...new Uint8Array(digest)));
 }
 
@@ -56,7 +56,7 @@ serve(async (req: Request) => {
       if (!eligible.data) return errorResponse('No active invitation or account for this number', 403);
       const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 900000 + 100000);
       const { data: id, error } = await db.rpc('issue_pilot_otp', {
-        target_phone: phone, target_purpose: purpose, code_digest: await otpDigest(phone, purpose, code),
+        target_phone: phone, target_purpose: purpose, code_digest: await otpDigest(tenantId, phone, purpose, code),
       });
       if (error) throw new ApiError('OTP unavailable', 503);
       if (!id) return errorResponse('Please wait before requesting another code', 429);
@@ -74,7 +74,7 @@ serve(async (req: Request) => {
       return errorResponse('Name and email are required', 400);
     }
     const { data: valid, error } = await db.rpc('consume_pilot_otp', {
-      target_phone: phone, target_purpose: purpose, code_digest: await otpDigest(phone, purpose, String(body.otp_code ?? '')),
+      target_phone: phone, target_purpose: purpose, code_digest: await otpDigest(tenantId, phone, purpose, String(body.otp_code ?? '')),
     });
     if (error) throw new ApiError('OTP unavailable', 503);
     if (valid !== true) return errorResponse('Invalid or expired code', 401);

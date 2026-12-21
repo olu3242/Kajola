@@ -1,6 +1,7 @@
 import { serve } from 'https://deno.land/std@0.205.0/http/server.ts';
 import { createClient, SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.30.0';
 import { jwtVerify } from 'npm:jose@6.1.3';
+import { matchesSessionUser, sessionCredential } from './session_contract.ts';
 
 export function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -59,15 +60,14 @@ export async function resolveSession(token: string, type: 'access' | 'refresh') 
     .gt('expires_at', new Date().toISOString()).maybeSingle();
   if (error) throw new ApiError('Session validation unavailable', 503);
   const user = data?.users;
-  if (!user?.is_active || !user.tenant_id || !user.tenants?.slug || user.tenants.slug !== Deno.env.get('KAJOLA_PILOT_TENANT_SLUG') ||
-      user.role !== payload.role || user.tenant_id !== payload.tenant_id) throw new ApiError('Unauthorized', 401);
+  if (!matchesSessionUser(payload, user, Deno.env.get('KAJOLA_PILOT_TENANT_SLUG'))) throw new ApiError('Unauthorized', 401);
   return { sub: user.id as string, role: user.role as string, tenant_id: user.tenant_id as string, sid: payload.sid };
 }
 
 export async function authenticateRequest(req: Request) {
-  const authHeader = req.headers.get('authorization');
-  if (!authHeader?.startsWith('Bearer ')) throw new ApiError('Unauthorized', 401);
-  return await resolveSession(authHeader.slice(7), 'access');
+  const token = sessionCredential(req.headers);
+  if (!token) throw new ApiError('Unauthorized', 401);
+  return await resolveSession(token, 'access');
 }
 
 export function handleError(err: unknown) {

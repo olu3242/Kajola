@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { edgeHeaders } from '@/lib/edge-headers';
 import { isLocalMode } from '@/lib/local-mode';
 import { handleLogin } from '@/lib/local-handlers';
 
@@ -29,7 +30,7 @@ async function proxyToFunction(action: string, body: unknown, req: NextRequest) 
       body = { refresh_token: session.refresh_token };
     }
     const upstream = await fetch(`${FUNCTIONS_URL}/auth/${action}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: edgeHeaders(), redirect: 'error', body: JSON.stringify(body),
       cache: 'no-store', signal: AbortSignal.timeout(12000),
     });
     if (action === 'logout' && (upstream.ok || upstream.status === 401)) return clear();

@@ -34,12 +34,16 @@ export default function PaymentCallbackPage() {
         return;
       }
 
-      const needsRecovery = data.booking?.booking_state === 'REQUIRES_RECOVERY'
+      const refundPending = data.booking?.payment_state === 'REFUND_PENDING' || data.booking?.refund_state === 'REQUESTED';
+      const needsRecovery = refundPending || data.booking?.booking_state === 'REQUIRES_RECOVERY'
         || data.booking?.recovery_state === 'REQUIRED' || data.booking?.recovery_state === 'AWAITING_CUSTOMER';
       setState(needsRecovery ? 'recovery' : 'success');
-      setMessage(needsRecovery
+      setMessage(refundPending ? 'Your payment was received after the booking closed. A refund has been requested.'
+        : needsRecovery
         ? 'Payment received. Your original slot is no longer available, but your money is protected. Choose an alternative or request a refund.'
-        : reference.startsWith('tip_') ? 'Your tip was confirmed.' : 'Payment confirmed! Your booking is confirmed.');
+        : data.purpose === 'TIP' ? 'Your tip was confirmed.'
+        : data.purpose === 'BALANCE' ? 'Your remaining balance was paid.'
+        : 'Payment confirmed! Your booking is confirmed.');
       setTimeout(() => router.replace(`/dashboard/bookings/${bookingId}`), 2000);
     }
     verify().catch(() => {
