@@ -127,7 +127,7 @@ function MarkdownBlock({ text }: { text: string }) {
     if (/^#{1,6}\s/.test(line)) {
       const level = line.match(/^(#{1,6})/)?.[1].length ?? 1;
       const content = line.replace(/^#{1,6}\s+/, '');
-      const Tag = `h${Math.min(level + 1, 6)}` as keyof JSX.IntrinsicElements;
+      const Tag = (['h2', 'h3', 'h4', 'h5', 'h6'] as const)[Math.min(level - 1, 4)];
       elements.push(
         <Tag key={key++} style={{ marginTop: level === 1 ? 28 : 18, marginBottom: 6, lineHeight: 1.3, fontWeight: 700, color: level <= 2 ? '#C8911A' : 'inherit' }}>
           {renderInline(content)}

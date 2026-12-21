@@ -30,14 +30,16 @@ async function handleStatusUpdate(
 
 export async function POST(
   req: NextRequest,
-  { params }: { params: { bookingId: string } }
+  { params: pending }: { params: Promise<{ bookingId: string }> }
 ) {
+  const params = await pending;
   return handleStatusUpdate(req, params);
 }
 
 export async function PATCH(
   req: NextRequest,
-  { params }: { params: { bookingId: string } }
+  { params: pending }: { params: Promise<{ bookingId: string }> }
 ) {
+  const params = await pending;
   return handleStatusUpdate(req, params);
 }

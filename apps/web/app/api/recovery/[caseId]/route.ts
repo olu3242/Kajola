@@ -4,7 +4,8 @@ import { isLocalMode } from '@/lib/local-mode';
 import { getSessionUser } from '@/lib/session';
 import { store } from '@/lib/store';
 
-export async function GET(req: NextRequest, { params }: { params: { caseId: string } }) {
+export async function GET(req: NextRequest, { params: pending }: { params: Promise<{ caseId: string }> }) {
+  const params = await pending;
   if (!isLocalMode) return forwardToFunctionWithQuery(`recovery/${params.caseId}`, req);
   const user = getSessionUser(req);
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

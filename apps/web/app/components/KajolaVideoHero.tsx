@@ -21,7 +21,6 @@ export default function KajolaVideoHero() {
 
   useEffect(() => {
     if (reducedMotion) {
-      setStatement(2);
       video.current?.pause();
       return;
     }
@@ -49,7 +48,7 @@ export default function KajolaVideoHero() {
       />
       <div className={styles.heroShade} />
       <div className={styles.heroContent} aria-live="polite" aria-atomic="true">
-        <h1 id="kajola-frontdoor-title" data-testid="hero-title" key={statements[statement]}>{statements[statement]}</h1>
+        <h1 id="kajola-frontdoor-title" data-testid="hero-title" key={statements[reducedMotion ? 2 : statement]}>{statements[reducedMotion ? 2 : statement]}</h1>
       </div>
       <a className={styles.scrollAffordance} href="#discover-kajola" aria-label="Explore Kajola services"><span>Explore</span><i aria-hidden="true">↓</i></a>
     </section>

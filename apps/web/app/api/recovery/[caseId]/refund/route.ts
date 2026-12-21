@@ -4,7 +4,8 @@ import { isLocalMode } from '@/lib/local-mode';
 import { getSessionUser } from '@/lib/session';
 import { requestRecoveryRefund } from '@/lib/local-handlers';
 
-export async function POST(req: NextRequest, { params }: { params: { caseId: string } }) {
+export async function POST(req: NextRequest, { params: pending }: { params: Promise<{ caseId: string }> }) {
+  const params = await pending;
   if (!isLocalMode) return forwardToFunction(`recovery/${params.caseId}/refund`, req);
   const user = getSessionUser(req);
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
