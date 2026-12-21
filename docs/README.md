@@ -4,6 +4,7 @@ Operational documentation for the Kajola monorepo scaffold.
 
 | File | Contents |
 |------|----------|
+| [Kajola current state, future state and gap analysis](kajola-gap-analysis.md) | December 2026 marketplace assessment, proposed Lagos pilot scope, priorities and release criteria |
 | `api-endpoints.md` | Full API endpoint contract — auth, method, request/response, errors |
 | `migration-pipeline.md` | Migration rules, local/staging/production flow, rollback strategy |
 | `architecture/OS_ARCHITECTURE.md` | Unified execution architecture and harmonization matrix |
