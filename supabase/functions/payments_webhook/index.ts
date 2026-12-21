@@ -1,6 +1,7 @@
 import { ApiError, createSupabaseClient, errorResponse, handleError, json, serve } from '../_shared.ts';
 
 import { sandboxKey, verifyIntent } from '../payments/sandbox.ts';
+import { matchesIntent } from '../payments/policy.ts';
 import { verifyRefund, verifyTransfer } from '../marketplace-operations/finance.ts';
 
 serve(async (req: Request) => {
@@ -30,6 +31,10 @@ async function handleWebhook(body: any) {
   if (typeof reference !== 'string' || !body.data?.id) throw new ApiError('Invalid payment reference', 400);
   const { data: payment, error } = await supabase.from('payments').select('*').eq('reference', reference).single();
   if (error || !payment) throw new ApiError('Unknown payment', 404);
+  // Validate the event against the stored intent even on a repeated receipt.
+  if (payment.provider !== 'paystack' || payment.metadata?.mode !== 'sandbox' || !matchesIntent(body.data, payment)) {
+    throw new ApiError('Unmatched Paystack charge', 409);
+  }
   const providerEventId = 'charge.success:' + String(body.data.id);
   const existing = await supabase.from('provider_events').select('status,provider_reference')
     .eq('provider', 'paystack').eq('provider_event_id', providerEventId).maybeSingle();
