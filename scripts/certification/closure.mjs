@@ -9,6 +9,12 @@ import assert from 'node:assert/strict';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const report = resolve(root, 'docs/certification/b01-b30/report.md');
 const source = readFileSync(report,'utf8');
+for (const [,target] of source.matchAll(/\]\(([^)]+)\)/g)) {
+  if (target.startsWith('https://') || target.startsWith('#')) continue;
+  const file = resolve(dirname(report),target.split('#')[0]);
+  const path = relative(root,file);
+  assert.ok(!isAbsolute(path) && !path.startsWith('..') && existsSync(file) && statSync(file).isFile(), 'Missing local evidence '+target);
+}
 const modes = new Set(process.argv.slice(2));
 for (const flag of modes) assert.ok(['--pilot','--run','--json'].includes(flag), 'Unknown option '+flag);
 const allowed = ['PASS','PARTIAL','FAIL','BLOCKED','DEFERRED'];
@@ -18,13 +24,7 @@ const rows = source.split(/\r?\n/).filter(line => /^\| B\d/.test(line)).map((lin
   assert.equal(fields.length,5,line);
   assert.equal(batch,'B'+String(i+1).padStart(2,'0'),line);
   assert.ok(allowed.includes(status) && scope && evidence && remaining,line);
-  const links = [...evidence.matchAll(/\]\(([^)#]+)\)/g)];
-  assert.ok(links.length, batch+' needs a local evidence link');
-  for (const [,target] of links) {
-    const file = resolve(dirname(report),target);
-    const path = relative(root,file);
-    assert.ok(!isAbsolute(path) && !path.startsWith('..') && existsSync(file) && statSync(file).isFile(),batch+' missing '+target);
-  }
+  assert.ok(/\]\((?!https:|#)[^)]+\)/.test(evidence), batch+' needs a local evidence link');
   return {batch,scope,status,evidence,remaining};
 });
 assert.equal(rows.length,30,'Report must cover B01 through B30 in order');
