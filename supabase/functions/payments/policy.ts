@@ -10,13 +10,20 @@ export function validAmount(value: unknown, ceiling: number): value is number {
     Number(value) <= ceiling;
 }
 
+export function matchesIntent(
+  data: Record<string, unknown> | undefined,
+  expected: { reference: string; amount_cents: number; currency: string },
+) {
+  return data?.domain === 'test' &&
+    data.reference === expected.reference && expected.currency === 'NGN' && data.currency === expected.currency &&
+    validAmount(data.amount, Number.MAX_SAFE_INTEGER) && data.amount === Number(expected.amount_cents);
+}
+
 export function boundTransaction(
   data: Record<string, unknown> | undefined,
   expected: { reference: string; amount_cents: number; currency: string },
 ) {
-  return data?.domain === 'test' && data.status === 'success' &&
-    data.reference === expected.reference && expected.currency === 'NGN' && data.currency === expected.currency &&
-    validAmount(data.amount, Number.MAX_SAFE_INTEGER) && data.amount === Number(expected.amount_cents);
+  return data?.status === 'success' && matchesIntent(data, expected);
 }
 
 export function verifiedTransfer(

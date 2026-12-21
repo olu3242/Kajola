@@ -8,12 +8,14 @@ import {
   serve,
 } from '../_shared.ts';
 
-import { checkout, type DB, reconcileIntent } from './sandbox.ts';
+import { checkout, type DB, reconcileIntent, sandboxReadiness } from './sandbox.ts';
 
 serve(async (req: Request) => {
   try {
     const path = new URL(req.url).pathname;
     const segments = path.split('/').filter(Boolean);
+
+    if (req.method === 'GET' && path === '/payments/readiness') return sandboxReadiness(req);
 
     if (req.method === 'GET' && segments[1] === 'history') {
       const auth = await authenticateRequest(req);

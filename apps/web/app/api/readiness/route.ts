@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { isDurableMode, isLocalMode, runtimeConfigurationErrors, runtimeMode } from '@/lib/local-mode';
 import { getRuntimeUser } from '@/lib/server-auth';
 import { workerIdentity } from '../internal/flow-worker/identity';
+import { checkoutReadiness } from './payment';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -40,6 +41,7 @@ export async function GET(req: NextRequest) {
   const target = workerIdentity();
   details.worker_target = target;
   checks.worker_target = target && process.env.FLOW_WORKER_TOKEN ? 'READY' : 'BLOCKED';
+  const checkout = runtimeMode === 'sandbox' ? checkoutReadiness() : 'BLOCKED';
 
   try {
     const [schemaRows, flowRows, workerRows, timerRows, outboxRows, deadLetterRows, recoveryRows, settlementRows, reconciliationRows, automationRows, messages, eventFailures] = await Promise.all([
@@ -103,9 +105,8 @@ export async function GET(req: NextRequest) {
 
   // Configuration evidence only. Payment verification and model execution
   // require their own external certification and are never sent by a probe.
-  checks.paystack = runtimeMode === 'sandbox' && process.env.PAYSTACK_SECRET_KEY?.startsWith('sk_test_')
-    && process.env.PAYSTACK_PUBLIC_KEY?.startsWith('pk_test_') ? 'READY' : 'BLOCKED';
-  details.payment_evidence = 'configuration_only';
+  checks.paystack = await checkout;
+  details.payment_evidence = checks.paystack === 'READY' ? 'web_and_edge_configuration_only' : 'unverified';
   checks.agentic = process.env.KAJOLA_REQUIRE_AI !== 'true' ? 'OPTIONAL' : process.env.ANTHROPIC_API_KEY ? 'READY' : 'BLOCKED';
   const ready = Object.values(checks).every((value) => value === 'READY' || value === 'OPTIONAL');
   return NextResponse.json({
