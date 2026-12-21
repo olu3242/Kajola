@@ -1,112 +1,97 @@
-import { serve, json, errorResponse, createSupabaseClient, getEnv } from '../_shared.ts';
-import { create, getNumericDate, verify, Payload } from 'https://deno.land/x/djwt@v2.12/mod.ts';
+import { serve, json, errorResponse, createSupabaseClient, sessionKey, authenticateRequest,
+  resolveSession, pilotTenant, ApiError, handleError } from '../_shared.ts';
+import { SignJWT } from 'npm:jose@6.1.3';
 
-const JWT_SECRET = getEnv('SUPABASE_JWT_SECRET');
-const ACCESS_TOKEN_TTL_SECONDS = 60 * 15;
-const REFRESH_TOKEN_TTL_SECONDS = 60 * 60 * 24 * 30;
-const OTP_TTL_SECONDS = 60 * 10;
+type Actor = { sub: string; role: string; tenant_id: string; sid: string };
+const sessionLifetime = 7 * 24 * 3600;
+
+async function tokens(actor: Actor) {
+  const key = await sessionKey();
+  const issue = (type: string, age: number) => new SignJWT({ ...actor, type })
+    .setProtectedHeader({ alg: 'HS256', typ: 'JWT' }).setIssuer('kajola').setAudience('marketplace')
+    .setIssuedAt().setExpirationTime(Math.floor(Date.now() / 1000) + age).sign(key);
+  return json({ user: { id: actor.sub, role: actor.role, tenant_id: actor.tenant_id },
+    access_token: await issue('access', 900), refresh_token: await issue('refresh', sessionLifetime) });
+}
+
+async function otpDigest(phone: string, purpose: string, code: string) {
+  const digest = await crypto.subtle.sign('HMAC', await sessionKey(),
+    new TextEncoder().encode(JSON.stringify(['otp', phone, purpose, code])));
+  return btoa(String.fromCharCode(...new Uint8Array(digest)));
+}
 
 serve(async (req: Request) => {
-  const url = new URL(req.url);
-  const path = url.pathname.replace(/^\/auth\/?/, '');
-  const method = req.method.toUpperCase();
-
   try {
-    if (method !== 'POST') {
-      return errorResponse('Method not allowed', 405);
+    if (req.method !== 'POST') return errorResponse('Method not allowed', 405);
+    const action = new URL(req.url).pathname.split('/').filter(Boolean).at(-1);
+    const body = await req.json().catch(() => ({}));
+    const db = createSupabaseClient();
+    if (action === 'session') {
+      const actor = await authenticateRequest(req);
+      return json({ user: { id: actor.sub, role: actor.role, tenant_id: actor.tenant_id } });
     }
-
-    const body = await req.json();
-    const supabase = createSupabaseClient();
-
-    switch (path) {
-      case 'signup':
-        return await handleSignup(supabase, body);
-      case 'login':
-        return await handleLogin(supabase, body);
-      case 'logout':
-        return await handleLogout(body);
-      case 'refresh':
-        return await handleRefresh(body);
-      case 'send-otp':
-        return await handleSendOtp(supabase, body);
-      default:
-        return errorResponse('Unknown auth action', 404);
+    if (action === 'refresh' || action === 'logout') {
+      const actor = body.refresh_token ? await resolveSession(body.refresh_token, 'refresh') : await authenticateRequest(req);
+      if (action === 'refresh') {
+        if (!body.refresh_token) return errorResponse('Refresh required', 401);
+        return await tokens(actor);
+      }
+      const { error } = await db.from('marketplace_sessions').update({ revoked_at: new Date().toISOString() }).eq('id', actor.sid);
+      if (error) throw new ApiError('Sign out unavailable', 503);
+      return json({ success: true });
     }
-  } catch (err) {
-    console.error(err);
-    return errorResponse(err instanceof Error ? err.message : 'Internal server error', 500);
+    if (!['signup', 'login', 'send-otp'].includes(action ?? '')) return errorResponse('Unknown auth action', 404);
+    const phone = String(body.phone ?? '').replace(/[\s-]/g, '').replace(/^0/, '+234');
+    const purpose = action === 'send-otp' ? body.purpose ?? 'login' : action;
+    if (!/^[+]234\d{10}$/.test(phone) || !['signup', 'login'].includes(purpose)) return errorResponse('Invalid phone or purpose', 400);
+    const tenantId = await pilotTenant(db);
+    if (action === 'send-otp') {
+      const allowed = Deno.env.get('KAJOLA_OTP_SANDBOX_PHONES')?.split(',').map(value => value.trim());
+      if (!allowed?.includes(phone)) return errorResponse('This number is outside the approved sandbox', 403);
+      const eligible = purpose === 'signup'
+        ? await db.from('pilot_invitations').select('phone').eq('tenant_id', tenantId).eq('phone', phone)
+            .is('accepted_at', null).gt('expires_at', new Date().toISOString()).maybeSingle()
+        : await db.from('users').select('id').eq('tenant_id', tenantId).eq('phone', phone).eq('is_active', true).maybeSingle();
+      if (eligible.error) throw new ApiError('Enrollment unavailable', 503);
+      if (!eligible.data) return errorResponse('No active invitation or account for this number', 403);
+      const code = String(crypto.getRandomValues(new Uint32Array(1))[0] % 900000 + 100000);
+      const { data: id, error } = await db.rpc('issue_pilot_otp', {
+        target_phone: phone, target_purpose: purpose, code_digest: await otpDigest(phone, purpose, code),
+      });
+      if (error) throw new ApiError('OTP unavailable', 503);
+      if (!id) return errorResponse('Please wait before requesting another code', 429);
+      try {
+        await deliverOtp(phone, code);
+      } catch (error) {
+        await db.from('auth_otps').update({ is_used: true }).eq('id', id);
+        throw error;
+      }
+      return json({ sent: true });
+    }
+    const name = String(body.full_name ?? '').trim();
+    const email = String(body.email ?? '').trim().toLowerCase();
+    if (action === 'signup' && (!name || name.length > 120 || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+      return errorResponse('Name and email are required', 400);
+    }
+    const { data: valid, error } = await db.rpc('consume_pilot_otp', {
+      target_phone: phone, target_purpose: purpose, code_digest: await otpDigest(phone, purpose, String(body.otp_code ?? '')),
+    });
+    if (error) throw new ApiError('OTP unavailable', 503);
+    if (valid !== true) return errorResponse('Invalid or expired code', 401);
+    const account = action === 'signup'
+      ? await db.rpc('accept_pilot_invite', { target_tenant: tenantId, target_phone: phone, target_name: name, target_email: email })
+      : await db.from('users').select('id,tenant_id,role,is_active').eq('tenant_id', tenantId).eq('phone', phone).single();
+    const user = Array.isArray(account.data) ? account.data[0] : account.data;
+    if (account.error || !user?.is_active || user.tenant_id !== tenantId) return errorResponse('Enrollment or login unavailable', 403);
+    const session = await db.from('marketplace_sessions').insert({
+      user_id: user.id, expires_at: new Date(Date.now() + sessionLifetime * 1000).toISOString(),
+    }).select('id').single();
+    if (session.error || !session.data) throw new ApiError('Session unavailable', 503);
+    return await tokens({ sub: user.id, role: user.role, tenant_id: user.tenant_id, sid: session.data.id });
+  } catch (error) {
+    return handleError(error);
   }
 });
-
-function getSigningKey() {
-  return new TextEncoder().encode(JWT_SECRET);
-}
-
-async function signJwt(payload: Payload, expiresInSeconds: number) {
-  return await create({ alg: 'HS256', typ: 'JWT' }, { ...payload, exp: getNumericDate(expiresInSeconds) }, getSigningKey());
-}
-
-async function verifyJwt(token: string) {
-  try {
-    return await verify(token, getSigningKey()) as Payload;
-  } catch {
-    return null;
-  }
-}
-
-async function createTokens(user: any) {
-  const access_token = await signJwt({ sub: user.id, role: user.role, tenant_id: user.tenant_id, type: 'access' }, ACCESS_TOKEN_TTL_SECONDS);
-  const refresh_token = await signJwt({ sub: user.id, role: user.role, tenant_id: user.tenant_id, type: 'refresh' }, REFRESH_TOKEN_TTL_SECONDS);
-  return { access_token, refresh_token };
-}
-
-async function validateOtp(supabase: ReturnType<typeof createSupabaseClient>, phone: string, code: string, purpose: string) {
-  const now = new Date().toISOString();
-  const { data: otp, error } = await supabase
-    .from('auth_otps')
-    .select('*')
-    .eq('phone', phone)
-    .eq('code', code)
-    .eq('purpose', purpose)
-    .eq('is_used', false)
-    .gte('expires_at', now)
-    .single();
-
-  if (error || !otp) {
-    return false;
-  }
-
-  await supabase.from('auth_otps').update({ is_used: true }).eq('id', otp.id);
-  return true;
-}
-
-async function createOtp(supabase: ReturnType<typeof createSupabaseClient>, phone: string, purpose: string) {
-  const code = Math.floor(100000 + Math.random() * 900000).toString();
-  const expiresAt = new Date(Date.now() + OTP_TTL_SECONDS * 1000).toISOString();
-
-  await supabase.from('auth_otps').insert({
-    phone,
-    code,
-    purpose,
-    expires_at: expiresAt,
-    metadata: {}
-  });
-
-  return code;
-}
-
-async function handleSendOtp(supabase: ReturnType<typeof createSupabaseClient>, body: any) {
-  const { phone, purpose = 'login' } = body;
-  if (!phone) {
-    return errorResponse('phone is required', 400);
-  }
-
-  const code = await createOtp(supabase, phone, purpose);
-  await deliverOtp(phone, code);
-
-  return json({ sent: true });
-}
 
 async function deliverOtp(phone: string, code: string): Promise<void> {
   const termiiKey = Deno.env.get('TERMII_API_KEY');
@@ -118,7 +103,7 @@ async function deliverOtp(phone: string, code: string): Promise<void> {
   const message = `Your Kajola verification code is ${code}. Valid for 10 minutes. Do not share this code.`;
 
   const resp = await fetch('https://api.ng.termii.com/api/sms/send', {
-    method: 'POST',
+    method: 'POST', signal: AbortSignal.timeout(8000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       to: phone,
@@ -134,94 +119,4 @@ async function deliverOtp(phone: string, code: string): Promise<void> {
     console.error('Termii SMS delivery failed', { status: resp.status });
     throw new ApiError('OTP_DELIVERY_FAILED', 502);
   }
-}
-
-async function handleSignup(supabase: ReturnType<typeof createSupabaseClient>, body: any) {
-  const { phone, otp_code, full_name, email, tenant_slug } = body;
-  if (!phone || !otp_code) {
-    return errorResponse('phone and otp_code are required', 400);
-  }
-
-  if (!(await validateOtp(supabase, phone, otp_code, 'signup'))) {
-    return errorResponse('Invalid or expired OTP', 401);
-  }
-
-  const { data: existingUser } = await supabase
-    .from('users')
-    .select('*')
-    .eq('phone', phone)
-    .single();
-
-  if (existingUser) {
-    return errorResponse('Phone number is already registered', 409);
-  }
-
-  const tenant = tenant_slug
-    ? await supabase.from('tenants').select('*').eq('slug', tenant_slug).single()
-    : null;
-
-  const tenantId = tenant_slug ? tenant.data?.id : null;
-  const authUid = crypto.randomUUID();
-
-  const { data: user, error } = await supabase.from('users').insert({
-    tenant_id: tenantId,
-    auth_uid: authUid,
-    role: 'client',
-    phone,
-    email,
-    full_name,
-    is_active: true,
-    metadata: {}
-  }).select().single();
-
-  if (error || !user) {
-    return errorResponse(error?.message ?? 'Failed to create user', 500);
-  }
-
-  const tokens = await createTokens(user);
-  return json({ user, ...tokens });
-}
-
-async function handleLogin(supabase: ReturnType<typeof createSupabaseClient>, body: any) {
-  const { phone, otp_code } = body;
-  if (!phone || !otp_code) {
-    return errorResponse('phone and otp_code are required', 400);
-  }
-
-  if (!(await validateOtp(supabase, phone, otp_code, 'login'))) {
-    return errorResponse('Invalid or expired OTP', 401);
-  }
-
-  const { data: user, error } = await supabase.from('users').select('*').eq('phone', phone).single();
-  if (error || !user) {
-    return errorResponse('Invalid phone or OTP', 401);
-  }
-
-  const tokens = await createTokens(user);
-  return json({ user, ...tokens });
-}
-
-async function handleLogout(body: any) {
-  return json({ success: true });
-}
-
-async function handleRefresh(body: any) {
-  const { refresh_token } = body;
-  if (!refresh_token) {
-    return errorResponse('refresh_token is required', 400);
-  }
-
-  const payload = await verifyJwt(refresh_token);
-  if (!payload || payload.type !== 'refresh') {
-    return errorResponse('Invalid refresh token', 401);
-  }
-
-  const userId = payload.sub as string;
-  const { data: user, error } = await createSupabaseClient().from('users').select('*').eq('id', userId).single();
-  if (error || !user) {
-    return errorResponse('User not found', 401);
-  }
-
-  const tokens = await createTokens(user);
-  return json(tokens);
 }

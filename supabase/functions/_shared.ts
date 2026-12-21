@@ -1,6 +1,6 @@
 import { serve } from 'https://deno.land/std@0.205.0/http/server.ts';
 import { createClient, SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2.30.0';
-import { verify, Payload } from 'https://deno.land/x/djwt@v2.12/mod.ts';
+import { jwtVerify } from 'npm:jose@6.1.3';
 
 export function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -30,28 +30,44 @@ export function getEnv(name: string) {
   return value;
 }
 
-const JWT_SECRET = getEnv('SUPABASE_JWT_SECRET');
+export async function pilotTenant(db = createSupabaseClient()) {
+  const slug = Deno.env.get('KAJOLA_PILOT_TENANT_SLUG');
+  if (!slug) throw new ApiError('Marketplace not configured', 503);
+  const { data, error } = await db.from('tenants').select('id').eq('slug', slug).single();
+  if (error || !data) throw new ApiError('Marketplace unavailable', 503);
+  return data.id as string;
+}
 
-function getJwtKey() {
-  return new TextEncoder().encode(JWT_SECRET);
+export async function sessionKey() {
+  const secret = Deno.env.get('KAJOLA_SESSION_SECRET');
+  if (!secret || new TextEncoder().encode(secret).length < 32) throw new ApiError('Sessions unavailable', 503);
+  return crypto.subtle.importKey('raw', new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+
+// Resolve the actor on every request, including refreshes. A signed role alone
+// cannot keep a suspended user or a revoked session active.
+export async function resolveSession(token: string, type: 'access' | 'refresh') {
+  const key = await sessionKey();
+  const payload = await jwtVerify(token, key, { algorithms: ['HS256'], issuer: 'kajola', audience: 'marketplace' }).then(result => result.payload).catch(() => null);
+  if (!payload || payload.type !== type || !payload.sub || typeof payload.sid !== 'string' ||
+      typeof payload.exp !== 'number' || payload.exp <= Date.now() / 1000) throw new ApiError('Unauthorized', 401);
+  const db = createSupabaseClient();
+  const { data, error } = await db.from('marketplace_sessions')
+    .select('id,users!inner(id,role,tenant_id,is_active,tenants!inner(slug))')
+    .eq('id', payload.sid).eq('user_id', payload.sub).is('revoked_at', null)
+    .gt('expires_at', new Date().toISOString()).maybeSingle();
+  if (error) throw new ApiError('Session validation unavailable', 503);
+  const user = data?.users;
+  if (!user?.is_active || !user.tenant_id || !user.tenants?.slug || user.tenants.slug !== Deno.env.get('KAJOLA_PILOT_TENANT_SLUG') ||
+      user.role !== payload.role || user.tenant_id !== payload.tenant_id) throw new ApiError('Unauthorized', 401);
+  return { sub: user.id as string, role: user.role as string, tenant_id: user.tenant_id as string, sid: payload.sid };
 }
 
 export async function authenticateRequest(req: Request) {
-  const authHeader = req.headers.get('authorization') ?? req.headers.get('Authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    throw new ApiError('Unauthorized', 401);
-  }
-
-  const token = authHeader.replace(/^Bearer\s+/i, '');
-  try {
-    const payload = await verify(token, getJwtKey()) as Payload;
-    if (!payload || payload.type !== 'access' || !payload.sub) {
-      throw new Error('Invalid access token');
-    }
-    return payload;
-  } catch (error) {
-    throw new ApiError('Unauthorized', 401);
-  }
+  const authHeader = req.headers.get('authorization');
+  if (!authHeader?.startsWith('Bearer ')) throw new ApiError('Unauthorized', 401);
+  return await resolveSession(authHeader.slice(7), 'access');
 }
 
 export function handleError(err: unknown) {
