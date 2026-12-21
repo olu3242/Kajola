@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { AppShell } from '../../components/shells';
 
 type Payment = {
   id: string;
@@ -33,12 +34,12 @@ export default function PaymentsPage() {
   }, []);
 
   return (
-    <main style={{ padding: 32, fontFamily: 'system-ui, sans-serif', maxWidth: 860, margin: '0 auto' }}>
+    <AppShell persona="customer" wide={false}>
       <h1>Payments</h1>
       {loading ? (
-        <p>Loading…</p>
+        <p role="status">Loading…</p>
       ) : error ? (
-        <p style={{ color: '#b91c1c' }}>{error}</p>
+        <p role="alert" style={{ color: '#b91c1c' }}>{error}</p>
       ) : payments.length === 0 ? (
         <p>No payments found.</p>
       ) : (
@@ -54,6 +55,6 @@ export default function PaymentsPage() {
           ))}
         </div>
       )}
-    </main>
+    </AppShell>
   );
 }

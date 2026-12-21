@@ -149,3 +149,13 @@ button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
 .kj-field select, .kj-field input { padding: .75rem; border: 1px solid var(--kj-border); border-radius: var(--kj-radius-sm); background: var(--kj-surface); color: inherit; }
 .kj-checkbox-list { display: grid; gap: .75rem; margin: 1rem 0; }
 @media (max-width: 760px) { .kj-settings-grid { grid-template-columns: 1fr; } }
+
+.kj-shell--workspace .kj-shell__main { overflow-wrap: anywhere; }
+.kj-shell--workspace :is(.kj-card, .kj-form, .kj-field, input, select) { min-width: 0; }
+.kj-shell--workspace .kj-row { flex-wrap: wrap; }
+.kj-shell--workspace .kj-shell__main :focus { scroll-margin-top: 88px; }
+@media (max-width: 720px) {
+  .kj-shell--workspace .kj-shell__header { position: static; flex-wrap: wrap; padding-top: 12px; }
+  .kj-shell--workspace .kj-shell__nav { width: 100%; flex-wrap: wrap; gap: 0 12px; }
+  .kj-shell--workspace .kj-shell__nav a { display: inline-flex; align-items: center; min-height: 44px; }
+}

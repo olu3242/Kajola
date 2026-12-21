@@ -16,7 +16,7 @@ const personaNav = {
 } as const;
 
 export function AppShell({ persona, children, wide = true }: ShellProps & { persona: keyof typeof personaNav }) {
-  return <div className="kj-shell"><header className="kj-shell__header"><KajolaLogoLink className="kj-shell__brand" markClassName="kj-shell__mark" /><nav className="kj-shell__nav" aria-label={`${persona} navigation`}>{personaNav[persona].map(([label, href]) => <Link key={href} href={href}>{label}</Link>)}<Link className="kj-nav-optional" href="/logout">Log out</Link></nav></header><main className={`kj-shell__main${wide ? ' kj-shell__main--wide' : ''}`}>{children}</main></div>;
+  return <div className="kj-shell kj-shell--workspace"><header className="kj-shell__header"><KajolaLogoLink className="kj-shell__brand" markClassName="kj-shell__mark" /><nav className="kj-shell__nav" aria-label={`${persona} navigation`}>{personaNav[persona].map(([label, href]) => <Link key={href} href={href}>{label}</Link>)}<Link prefetch={false} href="/logout">Log out</Link></nav></header><main className={`kj-shell__main${wide ? ' kj-shell__main--wide' : ''}`}>{children}</main></div>;
 }
 
 export function AuthShell({ children }: { children: ReactNode }) {
