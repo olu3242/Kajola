@@ -2,6 +2,9 @@ CREATE TYPE payment_mode AS ENUM ('instant','escrow');
 CREATE TYPE escrow_status AS ENUM ('held','released','refunded','disputed');
 
 ALTER TYPE booking_status ADD VALUE IF NOT EXISTS 'in_progress' AFTER 'confirmed';
+-- Later indexes use these enum values. PostgreSQL requires a commit first.
+ALTER TYPE booking_status ADD VALUE IF NOT EXISTS 'held' BEFORE 'cancelled';
+ALTER TYPE booking_status ADD VALUE IF NOT EXISTS 'checked_in' BEFORE 'cancelled';
 
 ALTER TABLE bookings
   ADD COLUMN IF NOT EXISTS payment_mode payment_mode NOT NULL DEFAULT 'instant';

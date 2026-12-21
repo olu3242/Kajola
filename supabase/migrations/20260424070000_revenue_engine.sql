@@ -4,6 +4,7 @@ DO $$ BEGIN
   CREATE TYPE subscription_tier AS ENUM ('free','pro','elite');
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+ALTER TABLE tenants ALTER COLUMN subscription_tier DROP DEFAULT;
 ALTER TABLE tenants
   ALTER COLUMN subscription_tier TYPE subscription_tier
   USING (
@@ -12,6 +13,7 @@ ALTER TABLE tenants
       ELSE 'free'::subscription_tier
     END
   );
+ALTER TABLE tenants ALTER COLUMN subscription_tier SET DEFAULT 'free';
 
 ALTER TABLE tenants
   ADD COLUMN IF NOT EXISTS platform_fee_percent NUMERIC(5,2) NOT NULL DEFAULT 10,

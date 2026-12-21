@@ -43,6 +43,8 @@ ALTER TABLE users
 
 -- ── Extend bookings with SORF columns ────────────────────────────────────────
 ALTER TABLE bookings
+  ADD COLUMN IF NOT EXISTS starts_at          timestamptz,
+  ADD COLUMN IF NOT EXISTS ends_at            timestamptz,
   ADD COLUMN IF NOT EXISTS held_until          timestamptz,
   ADD COLUMN IF NOT EXISTS total_amount_kobo   bigint,
   ADD COLUMN IF NOT EXISTS deposit_amount_kobo bigint,
@@ -59,9 +61,9 @@ BEGIN
   ) THEN
     EXECUTE 'CREATE INDEX bookings_no_overlap_idx ON bookings
       USING gist (artisan_id,
-        tstzrange(COALESCE(starts_at, requested_at),
-                  COALESCE(ends_at, requested_at + interval ''1 hour''), ''[)''))
-      WHERE status NOT IN (''cancelled'', ''no_show'')';
+        tstzrange(starts_at, ends_at, ''[)''))
+      WHERE starts_at IS NOT NULL AND ends_at IS NOT NULL
+        AND status NOT IN (''cancelled'', ''no_show'')';
   END IF;
 END $$;
 

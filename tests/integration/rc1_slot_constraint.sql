@@ -24,21 +24,21 @@ BEGIN
   IF customer_id IS NULL THEN RAISE EXCEPTION 'RC1_FIXTURE_REQUIRED: customer'; END IF;
 
   INSERT INTO bookings (
-    tenant_id, slot_id, service_id, artisan_id, client_id, status,
+    tenant_id, slot_id, service_id, artisan_id, client_id, user_id, status,
     starts_at, ends_at, held_until, idempotency_key
   ) VALUES (
     slot_row.tenant_id, slot_row.id, slot_row.service_id, slot_row.artisan_id,
-    customer_id, 'held', slot_row.start_at, slot_row.end_at, now() + interval '15 minutes', gen_random_uuid()
+    customer_id, customer_id, 'held', slot_row.start_at, slot_row.end_at, now() + interval '5 minutes', gen_random_uuid()
   );
 
   BEGIN
     INSERT INTO bookings (
-      tenant_id, slot_id, service_id, artisan_id, client_id, status,
+      tenant_id, slot_id, service_id, artisan_id, client_id, user_id, status,
       starts_at, ends_at, held_until, idempotency_key
     ) VALUES (
       slot_row.tenant_id, slot_row.id, slot_row.service_id, slot_row.artisan_id,
-      customer_id, 'held', slot_row.start_at + interval '1 minute',
-      slot_row.end_at, now() + interval '15 minutes', gen_random_uuid()
+      customer_id, customer_id, 'held', slot_row.start_at + interval '1 minute',
+      slot_row.end_at, now() + interval '5 minutes', gen_random_uuid()
     );
   EXCEPTION WHEN exclusion_violation THEN
     rejected := true;

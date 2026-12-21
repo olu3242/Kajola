@@ -1,5 +1,5 @@
 ALTER TYPE booking_status RENAME TO booking_status_old;
-CREATE TYPE booking_status AS ENUM ('pending','awaiting_payment','paid','confirmed','completed','cancelled');
+CREATE TYPE booking_status AS ENUM ('pending','awaiting_payment','paid','confirmed','completed','cancelled','no_show');
 
 ALTER TABLE bookings ALTER COLUMN status DROP DEFAULT;
 ALTER TABLE bookings
