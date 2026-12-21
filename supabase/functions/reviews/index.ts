@@ -1,7 +1,23 @@
-import { serve, json, errorResponse, createSupabaseClient, authenticateRequest, handleError, ApiError } from '../_shared.ts';
-import { emitSystemEvent } from '../automation_helpers.ts';
+import {
+  ApiError,
+  authenticateRequest,
+  createSupabaseClient,
+  errorResponse,
+  handleError,
+  json,
+  serve,
+} from '../_shared.ts';
 
-const allowedTags = new Set(['fast', 'professional', 'clean', 'great_value', 'on_time', 'late', 'rude', 'poor_quality']);
+const allowedTags = new Set([
+  'fast',
+  'professional',
+  'clean',
+  'great_value',
+  'on_time',
+  'late',
+  'rude',
+  'poor_quality',
+]);
 
 serve(async (req: Request) => {
   try {
@@ -11,11 +27,11 @@ serve(async (req: Request) => {
 
     if (req.method === 'POST' && path.length === 1) {
       const auth = await authenticateRequest(req);
-      return createReview(supabase, auth, await req.json());
+      return await createReview(supabase, auth, await req.json());
     }
 
     if (req.method === 'GET' && path.length === 3 && path[0] === 'artisans' && path[2] === 'reviews') {
-      return listArtisanReviews(supabase, path[1], url.searchParams);
+      return await listArtisanReviews(supabase, path[1], url.searchParams);
     }
 
     return errorResponse('Method not allowed', 405);
@@ -31,63 +47,34 @@ async function createReview(supabase: ReturnType<typeof createSupabaseClient>, a
   }
   if (auth.role !== 'client') throw new ApiError('Forbidden', 403);
 
-  const { data: booking, error: bookingError } = await supabase
-    .from('bookings')
-    .select('*')
-    .eq('id', booking_id)
-    .single();
-  if (bookingError || !booking) throw new ApiError('Booking not found', 404);
-  if (booking.status !== 'completed') throw new ApiError('Only completed bookings can be reviewed', 409);
-  if (booking.client_id !== auth.sub && booking.user_id !== auth.sub) throw new ApiError('Forbidden', 403);
-
-  const { data: existing } = await supabase.from('reviews').select('id').eq('booking_id', booking_id).maybeSingle();
-  if (existing) throw new ApiError('Booking already reviewed', 409);
-
-  const { data: review, error } = await supabase
-    .from('reviews')
-    .insert({
-      tenant_id: booking.tenant_id,
-      booking_id,
-      user_id: auth.sub,
-      client_id: auth.sub,
-      artisan_id: booking.artisan_id,
-      rating,
-      comment
-    })
-    .select()
-    .single();
-  if (error || !review) throw new ApiError(error?.message ?? 'Could not create review', 500);
-
-  await emitSystemEvent(supabase, booking.tenant_id, 'review_created', {
-    review_id: review.id,
-    booking_id,
-    artisan_id: review.artisan_id,
-    client_id: review.client_id,
-    rating
-  }, 'reviews', auth.sub, 'review', review.id);
-
+  if (typeof comment !== 'string' || comment.length > 2000) throw new ApiError('Invalid review comment', 400);
   const cleanTags = Array.isArray(tags)
     ? [...new Set(tags.map((tag) => String(tag).trim().toLowerCase()).filter((tag) => allowedTags.has(tag)))]
     : [];
-  if (cleanTags.length > 0) {
-    const { error: tagError } = await supabase
-      .from('review_tags')
-      .insert(cleanTags.map((tag) => ({ review_id: review.id, tag })));
-    if (tagError) throw new ApiError(tagError.message, 500);
-  }
-
-  const { data: stats } = await supabase.rpc('update_artisan_stats', { target_artisan_id: booking.artisan_id });
-  return json({ review: { ...review, tags: cleanTags }, artisan_stats: stats }, 201);
+  const { data, error } = await supabase.rpc('pilot_review', {
+    target_booking: booking_id,
+    target_customer: auth.sub,
+    stars: rating,
+    review_text: comment,
+    tags: cleanTags,
+  });
+  const review = Array.isArray(data) ? data[0] : data;
+  if (error || !review) throw new ApiError('Only completed bookings can be reviewed once', 409);
+  return json({ review: { ...review, tags: cleanTags } }, 201);
 }
 
-async function listArtisanReviews(supabase: ReturnType<typeof createSupabaseClient>, artisanId: string, params: URLSearchParams) {
+async function listArtisanReviews(
+  supabase: ReturnType<typeof createSupabaseClient>,
+  artisanId: string,
+  params: URLSearchParams,
+) {
   const limit = Math.min(Number(params.get('limit') || 20), 50);
   const offset = Number(params.get('offset') || 0);
   const rating = params.get('rating');
 
   let query = supabase
     .from('reviews')
-    .select('id, booking_id, user_id, artisan_id, rating, comment, created_at, review_tags(tag)')
+    .select('id, artisan_id, rating, comment, created_at, review_tags(tag)')
     .eq('artisan_id', artisanId)
     .is('flagged_at', null)
     .order('created_at', { ascending: false })

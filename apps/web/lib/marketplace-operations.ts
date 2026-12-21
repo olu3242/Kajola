@@ -98,7 +98,7 @@ export function classifyAgentAction(action: string): AgentActionRisk {
   if (forbiddenAgentActions.has(action)) return 'FORBIDDEN';
   if (humanApprovalActions.has(action)) return 'HUMAN_APPROVAL_REQUIRED';
   if (policyGatedActions.has(action)) return 'POLICY_GATED';
-  return 'AUTO_EXECUTE';
+  return ['incident.summarize','payment.explain','booking.summarize'].includes(action) ? 'AUTO_EXECUTE' : 'FORBIDDEN';
 }
 
 export function authorizeAgentAction(input: { action: string; policyPassed: boolean; humanApproved: boolean }) {

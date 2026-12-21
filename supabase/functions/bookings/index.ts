@@ -1,4 +1,14 @@
-import { serve, json, errorResponse, createSupabaseClient, authenticateRequest, handleError } from '../_shared.ts';
+import {
+  ApiError,
+  authenticateRequest,
+  createSupabaseClient,
+  errorResponse,
+  handleError,
+  json,
+  serve,
+} from '../_shared.ts';
+
+import { CHECKOUT_METHODS } from '../payments/policy.ts';
 
 serve(async (req: Request) => {
   try {
@@ -22,6 +32,19 @@ serve(async (req: Request) => {
       return await handleUpdateBookingStatus(supabase, auth, bookingId, body);
     }
 
+    if (req.method === 'POST' && segments.length === 3 && segments[2] === 'reschedule') {
+      if (auth.role !== 'client') return errorResponse('Forbidden', 403);
+      const body = await req.json();
+      const { data, error } = await supabase.rpc('pilot_reschedule', {
+        target_booking: segments[1],
+        target_customer: auth.sub,
+        target_slot: body.slot_id,
+        request_key: body.idempotency_key ?? crypto.randomUUID(),
+      });
+      if (error || !data) return errorResponse('That appointment cannot be rescheduled to this slot', 409);
+      return await handleGetBooking(supabase, auth, segments[1]);
+    }
+
     if (req.method === 'GET') {
       const bookingId = segments.length > 1 ? segments[1] : null;
       return bookingId
@@ -35,273 +58,144 @@ serve(async (req: Request) => {
   }
 });
 
-async function handleListBookings(supabase: ReturnType<typeof createSupabaseClient>, auth: any, params: URLSearchParams) {
-  const status = params.get('status');
-  let query = supabase
-    .from('bookings')
-    .select('*, services(name, price_cents, currency), artisans(business_name), payments(*), escrow_accounts(*), reviews(id,rating), recovery_cases(*, recovery_recommendations(*, booking_slots(start_at,end_at)))');
+type DB = ReturnType<typeof createSupabaseClient>;
 
-  if (auth.role === 'client') {
-    query = query.eq('client_id', auth.sub);
-  } else if (auth.role === 'tenant_admin') {
-    query = query.eq('tenant_id', auth.tenant_id);
-  } else {
-    return errorResponse('Forbidden', 403);
-  }
+// Do not return provider receipts, raw financial payloads or other customers' data.
+const projection = `id,tenant_id,client_id,artisan_id,service_id,slot_id,status,booking_state,payment_state,
+  fulfillment_state,settlement_state,hold_state,recovery_state,refund_state,reconciliation_state,
+  starts_at,ends_at,held_until,created_at,completed_at,confirmed_at,checked_in_at,
+  deposit_amount_kobo,total_amount_kobo,quote_snapshot_id,notes,
+  services(name,currency),artisans!inner(business_name,user_id),client:users!bookings_client_id_fkey(full_name),
+  payments(id,amount_cents,purpose,status,paid_at,payment_method),reviews(id,rating),gratuities(amount_kobo,payment_status),
+  refunds(amount,status),recovery_cases(id,state,recovery_recommendations(id,slot_id,rank,status,booking_slots(start_at,end_at)))`;
 
-  if (status) {
-    query = query.eq('status', status);
-  }
-
-  const { data, error } = await query.order('created_at', { ascending: false });
-  if (error) {
-    return errorResponse(error.message, 500);
-  }
-
-  return json({ bookings: data ?? [] });
+async function authorizedBookings(db: DB, auth: any, id?: string, status?: string | null) {
+  let query = db.from('bookings').select(projection);
+  query = query.eq('tenant_id', auth.tenant_id);
+  if (auth.role === 'client') query = query.eq('client_id', auth.sub);
+  else if (auth.role === 'artisan') query = query.eq('artisans.user_id', auth.sub);
+  else if (!['tenant_admin', 'super_admin'].includes(auth.role)) throw new ApiError('Forbidden', 403);
+  if (id) query = query.eq('id', id);
+  if (status) query = query.eq('status', status);
+  const { data, error } = await query.order('created_at', { ascending: false }).limit(200);
+  if (error) throw new ApiError('Could not load bookings', 503);
+  return (data ?? []).map((booking: any) => {
+    const reviews = Array.isArray(booking.reviews) ? booking.reviews : [booking.reviews].filter(Boolean);
+    const gratuities = Array.isArray(booking.gratuities) ? booking.gratuities : [booking.gratuities].filter(Boolean);
+    const paid = booking.payments.filter((p: any) => p.status === 'successful' && p.purpose !== 'TIP');
+    const received = paid.reduce((sum: number, p: any) => sum + Number(p.amount_cents), 0);
+    const total = Number(booking.total_amount_kobo);
+    return {
+      ...booking,
+      reviews,
+      gratuities,
+      artisans: undefined,
+      client: undefined,
+      services: undefined,
+      provider_id: booking.artisan_id,
+      provider_name: booking.artisans.business_name,
+      client_name: booking.client?.full_name,
+      service_name: booking.services?.name,
+      amount_paid_kobo: received,
+      balance_due_kobo: Math.max(0, total - received),
+      deposit_paid_at: paid.find((p: any) => p.purpose === 'DEPOSIT')?.paid_at ?? null,
+      payment_status: ['REFUNDED', 'PARTIALLY_REFUNDED', 'REFUND_PENDING'].includes(booking.payment_state)
+        ? booking.payment_state.toLowerCase()
+        : received >= total && received > 0
+        ? 'paid'
+        : received
+        ? 'partially_paid'
+        : 'unpaid',
+      settlement_status: booking.settlement_state,
+      review: reviews[0] ?? null,
+      confirmed_tip: gratuities.some((g: any) => g.payment_status === 'CONFIRMED'),
+      reviewed: reviews.length > 0,
+      tip_amount_kobo: gratuities.find((g: any) => g.payment_status === 'CONFIRMED')?.amount_kobo ?? 0,
+    };
+  });
 }
 
-async function handleGetBooking(supabase: ReturnType<typeof createSupabaseClient>, auth: any, bookingId: string) {
-  const { data: booking, error } = await supabase
-    .from('bookings')
-    .select('*, services(name, price_cents, currency), artisans(business_name), payments(*), escrow_accounts(*), reviews(id,rating), recovery_cases(*, recovery_recommendations(*, booking_slots(start_at,end_at)))')
-    .eq('id', bookingId)
+async function handleListBookings(db: DB, auth: any, params: URLSearchParams) {
+  return json({ bookings: await authorizedBookings(db, auth, undefined, params.get('status')) });
+}
+
+async function handleGetBooking(db: DB, auth: any, bookingId: string) {
+  const [booking] = await authorizedBookings(db, auth, bookingId);
+  if (!booking) throw new ApiError('Booking not found', 404);
+  const { data: quote, error } = await db.from('quote_snapshots').select('*').eq('id', booking.quote_snapshot_id)
     .single();
-
-  if (error) {
-    return errorResponse(error.message, 500);
-  }
-
-  if (!booking) {
-    return errorResponse('Booking not found', 404);
-  }
-
-  if (auth.role === 'client' && booking.client_id !== auth.sub) {
-    return errorResponse('Forbidden', 403);
-  }
-
-  if (auth.role === 'tenant_admin' && booking.tenant_id !== auth.tenant_id) {
-    return errorResponse('Forbidden', 403);
-  }
-
-  const { data: quote, error: quoteError } = await supabase
-    .from('quote_snapshots')
-    .select('*')
-    .eq('id', booking.quote_snapshot_id)
-    .single();
-  if (quoteError || !quote) {
-    return errorResponse('Immutable commerce snapshot not found', 409);
-  }
-
-  const successfulPayments = (booking.payments ?? []).filter((payment: any) =>
-    payment.status === 'successful' && String(payment.purpose ?? '').toUpperCase() !== 'TIP'
-  );
-  const previouslyPaid = successfulPayments.reduce(
-    (sum: number, payment: any) => sum + Number(payment.amount_cents ?? payment.amount ?? 0),
-    0,
-  );
+  if (error || !quote) throw new ApiError('Commerce snapshot unavailable', 409);
+  const previouslyPaid = booking.amount_paid_kobo;
   const remaining = Math.max(0, Number(quote.customer_total) - previouslyPaid);
-  const arrangement = String(quote.payment_arrangement ?? 'FULL').toUpperCase();
-  const purpose = previouslyPaid > 0
-    ? 'balance'
-    : ['DEPOSIT', 'PARTIAL'].includes(arrangement) ? 'deposit' : 'full';
-  const subtotalDue = purpose === 'deposit'
-    ? Math.min(remaining, Number(quote.amount_due_now))
-    : remaining;
-  const methods = ['bank_transfer', 'card', 'ussd', 'bank_account', 'payment_link', 'pay_at_venue', 'cash'];
-
+  const purpose = previouslyPaid ? 'balance' : 'deposit';
+  const subtotalDue = previouslyPaid ? remaining : Math.min(remaining, Number(quote.amount_due_now));
   return json({
-    booking: {
-      ...booking,
-      provider_name: booking.artisans?.business_name,
-      service_name: booking.services?.name,
-    },
+    booking,
     quote: {
       policy_version: quote.policy_version,
-      currency: quote.currency,
       purpose,
-      service_amount_kobo: Number(quote.service_base) + Number(quote.add_ons) - Number(quote.discount),
+      currency: quote.currency,
+      service_amount_kobo: Number(quote.customer_total),
       previously_paid_kobo: previouslyPaid,
       subtotal_due_kobo: subtotalDue,
       gateway_fee_kobo: 0,
-      platform_fee_kobo: Number(quote.kajola_gross_revenue),
+      platform_fee_kobo: Number(quote.provider_fee),
       customer_total_kobo: subtotalDue,
       provider_net_kobo: Number(quote.provider_net_entitlement),
-      balance_after_payment_kobo: Math.max(0, remaining - subtotalDue),
-      methods,
+      balance_after_payment_kobo: remaining - subtotalDue,
+      methods: CHECKOUT_METHODS,
     },
   });
 }
 
-async function handleUpdateBookingStatus(supabase: ReturnType<typeof createSupabaseClient>, auth: any, bookingId: string, body: any) {
-  const { status } = body;
-  const allowedStatuses = ['acknowledged', 'checked_in', 'in_progress', 'completed', 'cancelled', 'no_show', 'disputed'];
-  if (!status || !allowedStatuses.includes(status)) {
-    return errorResponse('Invalid status', 400);
-  }
-
-  const { data: booking, error: bookingError } = await supabase
-    .from('bookings')
-    .select('*')
-    .eq('id', bookingId)
-    .single();
-
-  if (bookingError || !booking) {
-    return errorResponse('Booking not found', 404);
-  }
-
-  if (auth.role === 'client') {
-    if (booking.client_id !== auth.sub) {
-      return errorResponse('Forbidden', 403);
-    }
-    if (status !== 'cancelled') {
-      return errorResponse('Clients may only cancel bookings', 403);
-    }
-    if (!['pending', 'held', 'awaiting_payment', 'confirmed'].includes(booking.status)) {
-      return errorResponse('This booking cannot be cancelled', 409);
-    }
-  } else if (auth.role === 'tenant_admin') {
-    if (booking.tenant_id !== auth.tenant_id) {
-      return errorResponse('Forbidden', 403);
-    }
-  } else if (auth.role === 'artisan') {
-    const { data: artisan } = await supabase.from('artisans').select('id').eq('id', booking.artisan_id).eq('user_id', auth.sub).maybeSingle();
-    if (!artisan) return errorResponse('Forbidden', 403);
-  } else {
-    return errorResponse('Forbidden', 403);
-  }
-
-  const stateMap: Record<string,string> = { acknowledged: 'PROVIDER_ACKNOWLEDGED', checked_in: 'CUSTOMER_CHECKED_IN', in_progress: 'IN_PROGRESS', completed: 'COMPLETED', cancelled: 'CANCELLED', no_show: 'NO_SHOW', disputed: 'DISPUTED' };
-  const actorRole = auth.role === 'client' ? 'CUSTOMER' : auth.role === 'artisan' ? 'PROVIDER' : 'TENANT_ADMIN';
-  const requestKey = String(body.idempotency_key ?? `fulfillment:${bookingId}:${stateMap[status]}:${auth.sub}`);
-  const correlationId = String(body.correlation_id ?? crypto.randomUUID());
-  const { data: transitioned, error: updateError } = await supabase.rpc('transition_booking_fulfillment', {
-    target_booking_id: bookingId, target_state: stateMap[status], target_actor_id: auth.sub,
-    target_actor_role: actorRole, target_reason_code: body.reason_code ?? body.reason ?? 'USER_REQUEST',
-    target_correlation_id: correlationId, request_key: requestKey,
+async function handleUpdateBookingStatus(db: DB, auth: any, bookingId: string, body: any) {
+  const states: Record<string, string> = {
+    acknowledged: 'PROVIDER_ACKNOWLEDGED',
+    checked_in: 'CUSTOMER_CHECKED_IN',
+    in_progress: 'IN_PROGRESS',
+    completed: 'COMPLETED',
+    cancelled: 'CANCELLED',
+    no_show: 'NO_SHOW',
+    disputed: 'DISPUTED',
+  };
+  const state = Object.hasOwn(states, body.status) ? states[body.status] : null;
+  if (!state) throw new ApiError('Invalid status', 400);
+  if (auth.role === 'client' && !['CANCELLED', 'DISPUTED'].includes(state)) throw new ApiError('Forbidden', 403);
+  if (!['client', 'artisan', 'tenant_admin'].includes(auth.role)) throw new ApiError('Forbidden', 403);
+  const [booking] = await authorizedBookings(db, auth, bookingId);
+  if (!booking) throw new ApiError('Booking not found', 404);
+  const { error } = await db.rpc('transition_booking_fulfillment', {
+    target_booking_id: bookingId,
+    target_state: state,
+    target_actor_id: auth.sub,
+    target_actor_role: auth.role === 'client' ? 'CUSTOMER' : auth.role === 'artisan' ? 'PROVIDER' : 'TENANT_ADMIN',
+    target_correlation_id: crypto.randomUUID(),
+    target_reason_code: String(body.reason_code ?? body.reason ?? 'USER_REQUEST').slice(0, 256),
+    request_key: `fulfillment:${bookingId}:${state}:${auth.sub}:${body.idempotency_key ?? booking.slot_id}`,
   });
-  const transitionedBooking = Array.isArray(transitioned) ? transitioned[0] : transitioned;
-  const { data: updated } = transitionedBooking
-    ? await supabase.from('bookings').select('*, services(name, price_cents, currency), artisans(business_name), payments(*), escrow_accounts(*), reviews(id,rating)').eq('id', bookingId).single()
-    : { data: null };
-
-  if (updateError || !updated) {
-    return errorResponse(updateError?.message ?? 'Could not update status', 500);
-  }
-
-  if (status === 'cancelled') {
-    await supabase
-      .from('booking_slots')
-      .update({ status: 'available', held_by_user_id: null, booking_id: null })
-      .eq('id', booking.slot_id);
-    const { data: successfulPayment } = await supabase.from('payments').select('id,amount_cents').eq('booking_id', bookingId).eq('status', 'successful').order('created_at', { ascending: false }).limit(1).maybeSingle();
-    await supabase.from('cancellation_decisions').upsert({ tenant_id: booking.tenant_id, booking_id: booking.id,
-      cancelled_by: auth.role === 'client' ? 'CUSTOMER' : 'PROVIDER', actor_id: auth.sub, policy_version: 'cancellation-v1',
-      cancellation_fee: 0, refund_amount: successfulPayment?.amount_cents ?? 0,
-      recovery_required: auth.role !== 'client', reason_code: body.reason_code ?? 'USER_REQUEST',
-      idempotency_key: `cancellation:${booking.id}:${auth.sub}` }, { onConflict: 'idempotency_key', ignoreDuplicates: true });
-    if (auth.role !== 'client') {
-      await supabase.from('recovery_cases').upsert({ tenant_id: booking.tenant_id, booking_id: booking.id,
-        payment_id: successfulPayment?.id ?? null, failure_reason: 'PROVIDER_CANCELLATION', original_slot_id: booking.slot_id,
-        state: 'REQUIRED', policy_version: 'recovery-v1', correlation_id: correlationId,
-      }, { onConflict: 'booking_id,failure_reason', ignoreDuplicates: true });
-      await supabase.from('bookings').update({ recovery_state: 'REQUIRED', settlement_state: 'HELD' }).eq('id', booking.id);
-    }
-  }
-
-  if (status === 'completed') {
-    const entitlement = await supabase.rpc('freeze_provider_entitlement', { target_booking_id: bookingId });
-    if (entitlement.error) return errorResponse(entitlement.error.message, 500);
-    await supabase.rpc('evaluate_booking_settlement', { target_booking_id: bookingId });
-  }
-
-  return json({ booking: updated });
+  if (error) throw new ApiError('Booking transition unavailable', 409);
+  return await handleGetBooking(db, auth, bookingId);
 }
 
-async function handleCreateBooking(supabase: ReturnType<typeof createSupabaseClient>, auth: any, body: any) {
-  const { slot_id, service_id, artisan_id, staff_id, notes, payment_mode = 'instant', payment_arrangement = 'DEPOSIT', payment_method = 'bank_transfer' } = body;
-  if (!slot_id || !service_id || !artisan_id) {
-    return errorResponse('slot_id, service_id, and artisan_id are required', 400);
+async function handleCreateBooking(db: DB, auth: any, body: any) {
+  const artisan = body.artisan_id ?? body.provider_id;
+  if (!body.slot_id || !body.service_id || !artisan) {
+    throw new ApiError('A provider, service and available slot are required', 400);
   }
-  if (!['instant', 'escrow'].includes(payment_mode)) {
-    return errorResponse('Invalid payment mode', 400);
+  if (body.payment_arrangement && body.payment_arrangement !== 'DEPOSIT') {
+    throw new ApiError('Pilot requires deposit', 409);
   }
-  if (!['FULL','DEPOSIT','PARTIAL','PAY_AT_SERVICE','CASH'].includes(payment_arrangement)) return errorResponse('Invalid payment arrangement', 400);
-  if (!['card','bank_transfer','payment_link','ussd','bank_account','pay_at_venue','cash'].includes(payment_method)) return errorResponse('Invalid payment method', 400);
-
-  const client_id = auth.sub as string;
-  const tenant_id = auth.tenant_id as string;
-
-  const { data: slot, error: slotError } = await supabase
-    .from('booking_slots')
-    .select('*')
-    .eq('id', slot_id)
-    .single();
-
-  if (slotError || !slot) {
-    return errorResponse('Booking slot not found', 404);
-  }
-
-  if (slot.tenant_id !== tenant_id) {
-    return errorResponse('Slot not available for your tenant', 403);
-  }
-
-  if (slot.artisan_id !== artisan_id || slot.service_id !== service_id) {
-    return errorResponse('Booking details do not match slot', 400);
-  }
-
-  const { data: service, error: serviceError } = await supabase
-    .from('services')
-    .select('price_cents, currency')
-    .eq('id', service_id)
-    .single();
-
-  if (serviceError || !service) {
-    return errorResponse('Service not found', 404);
-  }
-  const { data: tenant } = await supabase.from('tenants').select('platform_fee_percent').eq('id', tenant_id).single();
-  const platformFee = Math.max(0, Math.round(Number(service.price_cents) * Number(tenant?.platform_fee_percent ?? 0) / 100));
-  const dueNow = payment_arrangement === 'FULL' ? Number(service.price_cents)
-    : payment_arrangement === 'DEPOSIT' || payment_arrangement === 'PARTIAL' ? Math.ceil(Number(service.price_cents) * 0.3) : 0;
-
-  const suppliedKey = String(body.idempotency_key ?? '');
-  const requestKey = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(suppliedKey)
-    ? suppliedKey : crypto.randomUUID();
-  const existing = await supabase.from('bookings').select('*').eq('idempotency_key', requestKey).eq('tenant_id', tenant_id).maybeSingle();
-  if (existing.error) return errorResponse(existing.error.message, 500);
-  if (existing.data) return json({ booking: existing.data, cached: true });
-
-  const quoteExpiry = new Date(Date.now() + 5 * 60_000).toISOString();
-  const { data: quote, error: quoteError } = await supabase.from('quote_snapshots').insert({
-    tenant_id, slot_id, service_id, customer_id: client_id, currency: service.currency ?? 'NGN',
-    subtotal: service.price_cents, discount: 0, customer_fee: 0, total: service.price_cents,
-    pricing_version: 'booking-v2', policy_version: 'ng-commerce-v1', expires_at: quoteExpiry,
-    payment_arrangement, payment_method, service_base: service.price_cents, add_ons: 0,
-    service_price: service.price_cents, customer_total: service.price_cents,
-    provider_fee: platformFee, payment_processing_cost: 0, transfer_cost: 0, settlement_cost: 0,
-    tax_if_applicable: 0, tip: 0, subsidy: 0, recovery_credit: 0,
-    amount_due_now: dueNow, amount_due_at_service: Number(service.price_cents) - dueNow,
-    amount_paid: 0, amount_outstanding: service.price_cents,
-    provider_gross_entitlement: service.price_cents, provider_net_entitlement: Number(service.price_cents) - platformFee,
-    kajola_gross_revenue: platformFee, kajola_net_revenue: platformFee, settlement_amount: Number(service.price_cents) - platformFee,
-  }).select('id').single();
-  if (quoteError || !quote) return errorResponse(quoteError?.message ?? 'Could not persist quote', 500);
-
-  const { data: held, error: holdError } = await supabase.rpc('create_slot_hold', {
-    target_slot_id: slot_id, target_service_id: service_id, target_customer_id: client_id,
-    target_tenant_id: tenant_id, target_quote_snapshot_id: quote.id, request_key: requestKey,
-    hold_minutes: 5, target_staff_id: staff_id ?? null,
+  const { data, error } = await db.rpc('pilot_hold', {
+    target_slot: body.slot_id,
+    target_service: body.service_id,
+    target_provider: artisan,
+    target_customer: auth.sub,
+    target_tenant: auth.tenant_id,
+    request_key: body.idempotency_key ?? crypto.randomUUID(),
+    expected_price: body.expected_price_kobo ?? body.price_kobo ?? null,
+    target_notes: body.notes ?? null,
   });
-  if (holdError || !held) {
-    const conflict = holdError?.message?.includes('SLOT_UNAVAILABLE') || holdError?.code === '23P01';
-    return errorResponse(conflict ? 'Slot is not available' : holdError?.message ?? 'Could not hold slot', conflict ? 409 : 500);
-  }
-
-  const bookingId = Array.isArray(held) ? held[0]?.id : held.id;
-  const { data: booking, error: updateError } = await supabase.from('bookings').update({
-    user_id: client_id, payment_mode, total_amount: service.price_cents, notes,
-    metadata: { quote_snapshot_id: quote.id, pricing_version: 'booking-v2', payment_arrangement, payment_method },
-  }).eq('id', bookingId).select('*').single();
-  if (updateError || !booking) return errorResponse(updateError?.message ?? 'Booking hold persisted but response could not be loaded', 500);
-  return json({ booking, quote: { id: quote.id, expires_at: quoteExpiry } });
+  const item = Array.isArray(data) ? data[0] : data;
+  if (error || !item) throw new ApiError('Slot or price changed. Refresh availability.', 409);
+  return await handleGetBooking(db, auth, item.id);
 }
