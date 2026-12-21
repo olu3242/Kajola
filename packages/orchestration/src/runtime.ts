@@ -107,6 +107,7 @@ export type DurableWorkClaim = {
   node_id: string;
   attempt: number;
   idempotency_key: string;
+  lease_owner: string;
   input?: unknown;
 };
 
@@ -114,6 +115,7 @@ export interface DurableWorkerOptions {
   url: string;
   serviceRoleKey: string;
   workerId: string;
+  heartbeatId?: string;
   runtimeMode: 'sandbox' | 'production';
   deploymentSha?: string;
   batchSize?: number;
@@ -149,26 +151,21 @@ export class SupabaseWorkflowWorker {
       try {
         const output = await this.executeClaim(claim);
         if (this.completeClaim) await this.completeClaim(claim, output);
-        else await this.updateStep(claim.id, { status: 'COMPLETED', output, completed_at: new Date().toISOString(), lease_owner: null, lease_expires_at: null });
+        else throw new Error('PERMANENT:MISSING_FLOW_COMPLETION');
         completed += 1;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        const retryable = !message.startsWith('PERMANENT:');
-        if (retryable && claim.attempt < (this.options.maxAttempts ?? 3)) {
-          const delaySeconds = Math.min(300, 2 ** claim.attempt * 5);
-          await this.updateStep(claim.id, {
-            status: 'READY', attempt: claim.attempt + 1, error_message: message, retryable: true,
-            scheduled_at: new Date(Date.now() + delaySeconds * 1000).toISOString(), lease_owner: null, lease_expires_at: null,
-          });
-          retried += 1;
-        } else {
-          await this.updateStep(claim.id, { status: 'FAILED', error_message: message, retryable: false, lease_owner: null, lease_expires_at: null });
-          await this.request('/rest/v1/workflow_dead_letters', {
-            method: 'POST',
-            body: JSON.stringify({ flow_instance_id: claim.flow_instance_id, step_instance_id: claim.id, failure_class: retryable ? 'RETRY_EXHAUSTED' : 'PERMANENT', error_message: message, payload: claim.input ?? {}, attempts: claim.attempt }),
-          });
-          deadLettered += 1;
-        }
+        if (message === 'FLOW_LEASE_LOST') continue;
+        const state = await this.request<string>('/rest/v1/rpc/fail_flow_work', {
+          method: 'POST',
+          body: JSON.stringify({
+            target_step: claim.id, worker_id: claim.lease_owner, expected_attempt: claim.attempt,
+            failure: message.startsWith('PERMANENT:') ? 'PERMANENT' : 'DEPENDENCY_FAILURE',
+            max_attempts: this.options.maxAttempts ?? 3,
+          }),
+        });
+        if (state === 'READY') retried += 1;
+        if (state === 'FAILED') deadLettered += 1;
       }
     }
     await this.heartbeat({ completed, retried, deadLettered });
@@ -180,7 +177,7 @@ export class SupabaseWorkflowWorker {
       method: 'POST',
       headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({
-        worker_id: this.options.workerId,
+        worker_id: this.options.heartbeatId ?? this.options.workerId,
         worker_type: 'flow-workflow',
         runtime_mode: this.options.runtimeMode,
         deployment_sha: this.options.deploymentSha ?? null,
@@ -190,18 +187,13 @@ export class SupabaseWorkflowWorker {
     });
   }
 
-  private updateStep(id: string, update: Record<string, unknown>) {
-    return this.request(`/rest/v1/flow_step_instances?id=eq.${encodeURIComponent(id)}`, {
-      method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(update),
-    });
-  }
-
   private async request<T = unknown>(path: string, init: RequestInit): Promise<T> {
     const response = await this.fetcher(`${this.baseUrl}${path}`, {
+      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(8000),
       ...init,
       headers: { apikey: this.options.serviceRoleKey, Authorization: `Bearer ${this.options.serviceRoleKey}`, 'Content-Type': 'application/json', ...init.headers },
     });
-    if (!response.ok) throw new Error(`DEPENDENCY_UNAVAILABLE: ${response.status} ${await response.text()}`);
+    if (!response.ok) throw new Error(`DEPENDENCY_UNAVAILABLE: ${response.status}`);
     if (response.status === 204) return undefined as T;
     const text = await response.text();
     return (text ? JSON.parse(text) : undefined) as T;

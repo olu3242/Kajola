@@ -13,7 +13,7 @@ type AutomationRulePayload = {
 serve(async (req: Request) => {
   try {
     const auth = await authenticateRequest(req);
-    if (!['tenant_admin', 'super_admin'].includes(auth.role as string)) {
+    if (!auth.tenant_id || !['tenant_admin', 'super_admin'].includes(auth.role as string)) {
       return errorResponse('Forbidden', 403);
     }
 
@@ -21,6 +21,17 @@ serve(async (req: Request) => {
     const url = new URL(req.url);
     const segments = url.pathname.split('/').filter(Boolean);
     const action = segments[segments.length - 1];
+
+    if (req.method === 'POST' && action === 'recover') {
+      if (auth.role !== 'super_admin') throw new ApiError('Operator required', 403);
+      const { dead_letter_id, reason } = await req.json();
+      if (!dead_letter_id || typeof reason !== 'string' || !reason.trim()) throw new ApiError('Reason and dead letter required', 400);
+      const { data, error } = await supabase.rpc('recover_execution_failure', {
+        target_letter: dead_letter_id, target_actor: auth.sub, reason: reason.trim(),
+      });
+      if (error) throw new ApiError('Recovery unavailable or unsafe', 409);
+      return json({ status: data });
+    }
 
     if (req.method === 'GET' && action === 'events') {
       return await listEvents(supabase, url.searchParams, auth);
@@ -53,8 +64,10 @@ serve(async (req: Request) => {
 
 async function listEvents(supabase: ReturnType<typeof createSupabaseClient>, params: URLSearchParams, auth: any) {
   const status = params.get('status');
-  let query = supabase.from('system_events').select('*').order('created_at', { ascending: false });
-  if (auth.role === 'tenant_admin') query = query.eq('tenant_id', auth.tenant_id);
+  let query = supabase.from('system_events')
+    .select('id,tenant_id,event_type,status,retry_count,orchestration_status,orchestration_attempts,correlation_id,created_at,processed_at')
+    .eq('tenant_id', auth.tenant_id).order('created_at', { ascending: false });
+  if (status && !['pending','processing','failed','processed'].includes(status)) throw new ApiError('Invalid status', 400);
   if (status) query = query.eq('status', status);
   const { data, error } = await query.limit(100);
   if (error) throw new ApiError(error.message, 500);
@@ -65,23 +78,22 @@ async function retryEvent(supabase: ReturnType<typeof createSupabaseClient>, bod
   const eventId = body.event_id as string;
   if (!eventId) throw new ApiError('event_id is required', 400);
 
-  let query = supabase.from('system_events').update({ status: 'pending', retry_count: 0, processed_at: null, error_message: null }).eq('id', eventId);
-  if (auth.role === 'tenant_admin') query = query.eq('tenant_id', auth.tenant_id);
-  const { error: updateError } = await query;
-  if (updateError) throw new ApiError(updateError.message, 500);
-
-  let retryQuery = supabase.from('automation_runs').update({ status: 'pending', attempts: 0, last_error: null }).eq('event_id', eventId).eq('status', 'failed');
-  if (auth.role === 'tenant_admin') retryQuery = retryQuery.eq('tenant_id', auth.tenant_id);
-  const { error: runError } = await retryQuery;
-  if (runError) throw new ApiError(runError.message, 500);
+  if (auth.role !== 'super_admin') throw new ApiError('Operator required', 403);
+  if (typeof body.reason !== 'string' || !body.reason.trim()) throw new ApiError('Recovery reason required', 400);
+  const { data: letter } = await supabase.from('workflow_dead_letters').select('id').eq('event_id', eventId)
+    .eq('tenant_id',auth.tenant_id).eq('failure_class','AUTOMATION').eq('status','OPEN').single();
+  if (!letter) throw new ApiError('No failed event to retry', 409);
+  const { error: runError } = await supabase.rpc('recover_execution_failure', {
+    target_letter: letter.id, target_actor: auth.sub, reason: body.reason.trim(),
+  });
+  if (runError) throw new ApiError('Recovery unavailable or unsafe', 409);
 
   return json({ success: true, event_id: eventId });
 }
 
 async function listRules(supabase: ReturnType<typeof createSupabaseClient>, params: URLSearchParams, auth: any) {
   const triggerEvent = params.get('trigger_event');
-  let query = supabase.from('automation_rules').select('*').order('created_at', { ascending: false });
-  if (auth.role === 'tenant_admin') query = query.eq('tenant_id', auth.tenant_id);
+  let query = supabase.from('automation_rules').select('*').eq('tenant_id',auth.tenant_id).order('created_at', { ascending: false });
   if (triggerEvent) query = query.eq('trigger_event', triggerEvent);
   const { data, error } = await query.limit(100);
   if (error) throw new ApiError(error.message, 500);
@@ -89,10 +101,13 @@ async function listRules(supabase: ReturnType<typeof createSupabaseClient>, para
 }
 
 async function updateRule(supabase: ReturnType<typeof createSupabaseClient>, ruleId: string, body: AutomationRulePayload, auth: any) {
-  let query = supabase.from('automation_rules').update(body).eq('id', ruleId);
-  if (auth.role === 'tenant_admin') query = query.eq('tenant_id', auth.tenant_id);
-  const { data, error } = await query.select('*').single();
-  if (error) throw new ApiError(error.message, 500);
+  if (typeof body.is_active !== 'boolean' || Object.keys(body).some((key) => !['id','rule_id','is_active'].includes(key))) {
+    throw new ApiError('Only enable or disable an existing rule', 400);
+  }
+  const { data, error } = await supabase.rpc('set_automation_rule_enabled', {
+    target_rule: ruleId, target_actor: auth.sub, enabled: body.is_active,
+  });
+  if (error) throw new ApiError('Rule unavailable', 403);
   return json({ rule: data });
 }
 
@@ -100,39 +115,39 @@ async function createDefaultRules(supabase: ReturnType<typeof createSupabaseClie
   const tenant_id = auth.tenant_id as string;
   const rules = [
     {
-      name: 'Notify artisan on booking creation',
-      trigger_event: 'booking.created',
+      name: 'Service publication',
+      trigger_event: 'service.published',
       conditions: {},
       action_type: 'send_notification',
       config: {
         channel: 'in_app',
         user_id: 'payload.artisan_id',
-        title: 'New booking request',
-        body: 'You have a new booking request. Confirm it quickly to keep your response time strong.'
+        title: 'Service saved',
+        body: 'Check your working hours and verification status before accepting bookings.'
       }
     },
     {
-      name: 'Send confirmation after payment',
-      trigger_event: 'payment.succeeded',
+      name: 'Reservation expiry',
+      trigger_event: 'booking.expired',
       conditions: {},
       action_type: 'send_notification',
       config: {
         channel: 'in_app',
         user_id: 'payload.client_id',
-        title: 'Booking confirmed',
-        body: 'Your payment is successful and your artisan has been notified.'
+        title: 'Reservation expired',
+        body: 'The hold ended. Check payment status before choosing another slot.'
       }
     },
     {
-      name: 'Request review after completion',
-      trigger_event: 'booking.completed',
+      name: 'Cancellation',
+      trigger_event: 'booking.cancelled',
       conditions: {},
       action_type: 'send_notification',
       config: {
         channel: 'in_app',
         user_id: 'payload.client_id',
-        title: 'How was the service?',
-        body: 'Please rate your artisan and help build trust for future bookings.'
+        title: 'Booking cancelled',
+        body: 'Check your booking details for any outstanding refund.'
       }
     },
     {
@@ -161,8 +176,9 @@ async function createDefaultRules(supabase: ReturnType<typeof createSupabaseClie
     }
   ];
 
-  const rulesWithTenant = rules.map((rule) => ({ ...rule, tenant_id }));
-  const { data, error } = await supabase.from('automation_rules').insert(rulesWithTenant).select('*');
+  const rulesWithTenant = rules.map((rule) => ({ ...rule, tenant_id, template_key: rule.trigger_event }));
+  const { data, error } = await supabase.from('automation_rules')
+    .upsert(rulesWithTenant, { onConflict: 'tenant_id,template_key', ignoreDuplicates: true }).select('*');
   if (error) throw new ApiError(error.message, 500);
   return json({ created: data });
 }

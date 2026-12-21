@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseWorkflowWorker, type DurableWorkClaim } from '@kajola/orchestration';
-import { isDurableMode, runtimeMode } from '@/lib/local-mode';
+import { isDurableMode, runtimeConfigurationErrors, runtimeMode } from '@/lib/local-mode';
+import { workerIdentity } from './identity';
 import {
   createDurableBookingOrchestrator,
   deliverDurableBookingEvent,
@@ -11,75 +12,96 @@ import {
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
-const supportedEvents = ['booking.held', 'payment.succeeded', 'booking.confirmed', 'booking.completed'];
-
+// Only the sandbox runner can request work. No caller-selected endpoints.
 export async function POST(req: NextRequest) {
-  const expectedToken = process.env.FLOW_WORKER_TOKEN;
-  if (!expectedToken || req.headers.get('x-kajola-worker-token') !== expectedToken) {
+  const token = process.env.FLOW_WORKER_TOKEN;
+  if (!token || req.headers.get('x-kajola-worker-token') !== token) {
     return NextResponse.json({ code: 'NOT_FOUND' }, { status: 404 });
   }
-  if (!isDurableMode) return NextResponse.json({ code: 'DURABLE_RUNTIME_REQUIRED', mode: runtimeMode }, { status: 503 });
+  return tick(req);
+}
 
+async function tick(req: NextRequest) {
+  const identity = workerIdentity();
+  if (!identity || !isDurableMode || runtimeMode !== 'sandbox' || runtimeConfigurationErrors().length || !process.env.FLOW_WORKER_TOKEN) {
+    return NextResponse.json({ code: 'DURABLE_RUNTIME_REQUIRED', mode: runtimeMode }, { status: 503 });
+  }
+  if (identity.environment === 'preview' && (req.nextUrl.origin !== identity.origin
+    || req.headers.get('x-kajola-expected-sha') !== identity.sha)) {
+    return NextResponse.json({ code: 'STAGE_IDENTITY_MISMATCH' }, { status: 409 });
+  }
+  const heartbeatId = `${process.env.VERCEL_GIT_COMMIT_SHA ?? process.env.HOSTNAME ?? 'local'}-booking`;
+  const workerId = `${heartbeatId}-${crypto.randomUUID()}`;
   try {
-    const eventResult = await processEvents();
-    const expiredHolds = await durableRequest<number>('/rest/v1/rpc/release_expired_slot_holds', { method: 'POST', body: JSON.stringify({ batch_size: 100 }) });
-    const flowRuntime = createDurableBookingOrchestrator();
-    await flowRuntime.ready;
+    const expired = await rpc<number>('release_expired_slot_holds', { batch_size: 100 });
+    const flow = createDurableBookingOrchestrator();
+    await flow.ready;
     const worker = new SupabaseWorkflowWorker({
       url: process.env.NEXT_PUBLIC_SUPABASE_URL!, serviceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY!,
-      workerId: process.env.HOSTNAME ?? `web-${process.pid}`, runtimeMode: runtimeMode as 'sandbox' | 'production',
+      workerId, heartbeatId, runtimeMode, batchSize: 5,
       deploymentSha: process.env.DEPLOYMENT_SHA ?? process.env.VERCEL_GIT_COMMIT_SHA,
     }, executeBookingClaim, async (claim: DurableWorkClaim, output: unknown) => {
-      await flowRuntime.orchestrator.completeWork(claim.flow_instance_id, claim.id, output);
+      await flow.orchestrator.completeWork(claim.flow_instance_id, claim.id, output, {
+        stepId: claim.id, owner: claim.lease_owner, attempt: claim.attempt,
+      });
     });
-    const workResult = await worker.runOnce();
-    const resumedTimers = await resumeDueFlows(flowRuntime.orchestrator, flowRuntime.repository);
-    return NextResponse.json({ status: 'ok', mode: runtimeMode, events: eventResult, expired_holds: expiredHolds, work: workResult, resumed_timers: resumedTimers });
-  } catch (error) {
-    return NextResponse.json({ code: 'DEPENDENCY_UNAVAILABLE', message: error instanceof Error ? error.message : 'Worker failed' }, { status: 503 });
+    const events = await processEvents();
+    const work = await worker.runOnce();
+    let resumed = 0;
+    for (const instance of await flow.repository.findInstances({ status: 'SCHEDULED' })) {
+      if (!instance.steps.some((step) => step.status === 'SCHEDULED' && step.scheduledAt && Date.parse(step.scheduledAt) <= Date.now())) continue;
+      await flow.orchestrator.resumeFlow(instance.id);
+      resumed++;
+    }
+    const notifications = await rpc('dispatch_sandbox_notifications', { batch_size: 50 });
+    const automation = await runAutomation();
+    const interrupted = automation.status === 'UNAVAILABLE';
+    const result = { status: interrupted ? 'degraded' : 'ok', workerId, mode: runtimeMode, events, expired, work, resumed, notifications, automation };
+    console.info('kajola.worker.tick', result);
+    return NextResponse.json(result, { status: interrupted ? 503 : 200 });
+  } catch {
+    console.error('kajola.worker.failed', { workerId, code: 'DEPENDENCY_UNAVAILABLE' });
+    return NextResponse.json({ code: 'DEPENDENCY_UNAVAILABLE', workerId }, { status: 503 });
   }
+}
+
+function rpc<T>(name: string, body: Record<string, unknown>) {
+  return durableRequest<T>(`/rest/v1/rpc/${name}`, { method: 'POST', body: JSON.stringify(body) });
 }
 
 async function processEvents() {
-  const filter = supportedEvents.map((event) => `event_type.eq.${event}`).join(',');
-  const events = await durableRequest<DurableSystemEvent[]>(`/rest/v1/system_events?orchestration_status=in.(PENDING,RETRYING)&or=(${filter})&select=*&order=created_at.asc&limit=25`);
-  let processed = 0;
-  let failed = 0;
+  const events = await rpc<DurableSystemEvent[]>('claim_booking_events', { batch_size: 8 });
+  const counts: Record<string, number> = {};
   for (const event of events) {
-    const locked = await durableRequest<DurableSystemEvent[]>(`/rest/v1/system_events?id=eq.${event.id}&orchestration_status=in.(PENDING,RETRYING)&select=*`, {
-      method: 'PATCH', headers: { Prefer: 'return=representation' },
-      body: JSON.stringify({ orchestration_status: 'PROCESSING', orchestration_attempts: Number(event.orchestration_attempts ?? 0) + 1 }),
-    });
-    if (!locked[0]) continue;
+    let outcome = 'OK';
     try {
-      await deliverDurableBookingEvent(locked[0]);
-      await updateEvent(event.id, { orchestration_status: 'PROCESSED', orchestration_error: null });
-      processed += 1;
+      if ((event.orchestration_attempts ?? 0) > 30) outcome = 'LEASE_EXHAUSTED';
+      else await deliverDurableBookingEvent(event);
     } catch (error) {
-      const attempts = Number(event.orchestration_attempts ?? 0) + 1;
-      const terminal = attempts >= 3 || (error instanceof Error && error.message.startsWith('PERMANENT:'));
-      await updateEvent(event.id, { orchestration_status: terminal ? 'DEAD_LETTER' : 'RETRYING', orchestration_error: error instanceof Error ? error.message : String(error) });
-      if (terminal) await durableRequest('/rest/v1/workflow_dead_letters', {
-        method: 'POST', body: JSON.stringify({ tenant_id: event.tenant_id, event_id: event.id, failure_class: 'EVENT_DELIVERY', error_message: error instanceof Error ? error.message : String(error), payload: event.payload, attempts }),
-      });
-      failed += 1;
+      const reason = error instanceof Error ? error.message : '';
+      outcome = reason === 'FLOW_EVENT_EARLY' || reason === 'FLOW_VERSION_CONFLICT' ? 'EARLY'
+        : reason.startsWith('PERMANENT:') ? 'PERMANENT' : 'RETRY';
     }
+    const state = await rpc<string>('finish_booking_event', { target_event: event.id, token: event.orchestration_lease, outcome });
+    counts[state] = (counts[state] ?? 0) + 1;
+    console.info('kajola.event.delivery', { eventId: event.id, correlationId: event.correlation_id, attempt: event.orchestration_attempts, state });
   }
-  return { claimed: events.length, processed, failed };
+  return counts;
 }
 
-function updateEvent(id: string, update: Record<string, unknown>) {
-  return durableRequest(`/rest/v1/system_events?id=eq.${id}`, { method: 'PATCH', headers: { Prefer: 'return=minimal' }, body: JSON.stringify(update) });
-}
-
-async function resumeDueFlows(orchestrator: ReturnType<typeof createDurableBookingOrchestrator>['orchestrator'], repository: ReturnType<typeof createDurableBookingOrchestrator>['repository']) {
-  const scheduled = await repository.findInstances({ status: 'SCHEDULED' });
-  let resumed = 0;
-  for (const instance of scheduled) {
-    const before = instance.version;
-    const result = await orchestrator.resumeFlow(instance.id);
-    if (result.version > before) resumed += 1;
+async function runAutomation() {
+  try {
+    const anon = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
+    const response = await fetch(`${process.env.SUPABASE_FUNCTIONS_URL!.replace(/\/$/,'')}/process-events`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(8000),
+      headers: { apikey: anon, Authorization: `Bearer ${anon}`, 'x-kajola-worker-token': process.env.FLOW_WORKER_TOKEN! },
+    });
+    if (!response.ok) return { status: 'UNAVAILABLE' };
+    const result = await response.json();
+    return { status: 'OK', processed: Number(result.processed), failed: Number(result.failed) };
+  } catch {
+    return { status: 'UNAVAILABLE' };
   }
-  return resumed;
 }

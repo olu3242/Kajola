@@ -17,7 +17,7 @@ import type {
   FlowStepInstance,
 } from './model';
 import { validateFlowDefinition } from './model';
-import type { FlowRepository } from './repository';
+import type { FlowRepository, FlowTransition } from './repository';
 import type { RuntimeAdapter } from './runtime';
 
 export interface GovernanceAdapter {
@@ -105,6 +105,17 @@ export class MilestoneWorkflowAdapter implements WorkflowAdapter {
 }
 
 export class PersistentFlowOrchestrator implements FlowOrchestrator {
+  // Each loaded graph owns its pending changes. Failed version checks discard
+  // these alongside the graph, so a retry never reuses another attempt's audit.
+  private readonly transitions = new WeakMap<FlowInstance, FlowTransition>();
+  private readonly creating = new WeakSet<FlowInstance>();
+
+  private transition(instance: FlowInstance) {
+    const pending = this.transitions.get(instance) ?? { audit: [] };
+    this.transitions.set(instance, pending);
+    return pending;
+  }
+
   constructor(
     readonly repository: FlowRepository,
     readonly runtime: RuntimeAdapter,
@@ -144,7 +155,7 @@ export class PersistentFlowOrchestrator implements FlowOrchestrator {
     };
     instance.steps[0].flowInstanceId = instance.id;
     instance.steps[0].completedAt = timestamp;
-    await this.repository.saveInstance(instance);
+    this.creating.add(instance);
     await this.audit(instance, 'flow.started', input.actor, { flowKey: definition.key, flowVersion: definition.version });
     this.activateOutgoing(instance, definition, startNode.id);
     return this.advance(instance, definition);
@@ -170,12 +181,22 @@ export class PersistentFlowOrchestrator implements FlowOrchestrator {
   async processEvent(flowInstanceId: string, event: FlowEvent): Promise<FlowInstance> {
     const instance = await this.requireInstance(flowInstanceId);
     this.assertTenant(instance, event.tenantId);
+    if (event.workflowId && event.workflowId !== instance.workflowId) throw new Error('FLOW_WORKFLOW_MISMATCH');
     if (await this.repository.hasReceipt(instance.id, event.eventId)) return instance;
     this.assertMutable(instance);
     const definition = await this.requireDefinition(instance.flowKey, instance.flowVersion);
     const waiting = instance.steps.filter((step) => step.status === 'WAITING_FOR_EVENT' && this.node(definition, step.nodeId).eventTypes?.includes(event.eventType));
-    instance.context.lastEvent = event;
-    instance.context[`event:${event.eventType}`] = event.payload;
+    // A durable worker may see the payment and completion before the timer
+    // or confirmation tasks run. Keep these events replayable until their wait.
+    if (!waiting.length && definition.nodes.some((node) =>
+      node.type === 'WAIT_EVENT' && node.eventTypes?.includes(event.eventType)
+      && !instance.steps.some((step) => step.nodeId === node.id && step.status === 'COMPLETED')
+    )) throw new Error('FLOW_EVENT_EARLY');
+    this.transition(instance).event = event;
+    if (waiting.length) {
+      instance.context.lastEvent = event;
+      instance.context[`event:${event.eventType}`] = event.payload;
+    }
     for (const step of waiting) {
       step.status = 'COMPLETED';
       step.output = event.payload;
@@ -183,10 +204,7 @@ export class PersistentFlowOrchestrator implements FlowOrchestrator {
       this.activateOutgoing(instance, definition, step.nodeId);
     }
     await this.audit(instance, waiting.length ? 'event.consumed' : 'event.ignored', event.actor ?? systemActor, { eventId: event.eventId, eventType: event.eventType, waitingSteps: waiting.map((step) => step.id) });
-    const advanced = await this.advance(instance, definition);
-    await this.repository.saveReceipt({ eventId: event.eventId, flowInstanceId: instance.id, receivedAt: this.now().toISOString() });
-    await this.repository.resolveCallbackExpectation(instance.id, event.eventType, event.eventId);
-    return advanced;
+    return this.advance(instance, definition);
   }
 
   async completeTask(input: CompleteTaskInput): Promise<FlowInstance> {
@@ -211,12 +229,16 @@ export class PersistentFlowOrchestrator implements FlowOrchestrator {
     return this.advance(instance, definition);
   }
 
-  async completeWork(flowInstanceId: string, stepInstanceId: string, output?: unknown) {
+  async completeWork(flowInstanceId: string, stepInstanceId: string, output?: unknown, lease?: FlowTransition['lease']) {
     const instance = await this.requireInstance(flowInstanceId);
     this.assertMutable(instance);
     const definition = await this.requireDefinition(instance.flowKey, instance.flowVersion);
     const step = this.step(instance, stepInstanceId);
     if (!['READY', 'RUNNING'].includes(step.status)) throw new Error('WORK_NOT_CLAIMED');
+    if (lease) {
+      if (lease.stepId !== step.id || lease.attempt !== step.attempt || step.status !== 'RUNNING') throw new Error('FLOW_LEASE_LOST');
+      this.transition(instance).lease = lease;
+    }
     step.status = 'COMPLETED';
     step.output = output;
     instance.context[step.nodeId] = output;
@@ -256,7 +278,7 @@ export class PersistentFlowOrchestrator implements FlowOrchestrator {
     step.status = 'READY';
     step.error = undefined;
     step.attempt += 1;
-    step.idempotencyKey = `${instance.id}:${step.nodeId}:${step.attempt}`;
+    // A recovery attempt must use the original downstream effect identity.
     instance.status = 'RUNNING';
     await this.audit(instance, 'task.retry_requested', actor, { stepInstanceId }, step.id);
     return this.advance(instance, definition);
@@ -457,16 +479,18 @@ export class PersistentFlowOrchestrator implements FlowOrchestrator {
   }
 
   private async persist(instance: FlowInstance) {
-    const expectedVersion = instance.version;
+    const expectedVersion = this.creating.has(instance) ? undefined : instance.version;
     instance.version += 1;
     instance.updatedAt = this.now().toISOString();
-    await this.repository.saveInstance(instance, expectedVersion);
+    await this.repository.saveInstance(instance, expectedVersion, this.transitions.get(instance));
+    this.transitions.delete(instance);
+    this.creating.delete(instance);
     return instance;
   }
 
   private async audit(instance: FlowInstance, action: string, actor: FlowInstance['actor'], details: Record<string, unknown>, stepInstanceId?: string) {
     const entry: FlowAuditEntry = { id: this.uuid(), flowInstanceId: instance.id, tenantId: instance.tenantId, action, actor, correlationId: instance.correlationId, causationId: instance.causationId, stepInstanceId, details, occurredAt: this.now().toISOString() };
-    await this.repository.appendAudit(entry);
+    this.transition(instance).audit.push(entry);
   }
 
   private async requireDefinition(key: string, version: number) {

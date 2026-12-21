@@ -107,7 +107,7 @@ Prohibited: ${def.prohibitedActions.join(', ')}.
 You must request human approval for any R3/R4 action.
 Return a JSON object as your final answer.`;
 
-    const messages = [
+    const messages: Array<{ role: 'assistant' | 'user'; content: string }> = [
       { role: 'user' as const, content: JSON.stringify(req.input) },
     ];
 
@@ -122,7 +122,7 @@ Return a JSON object as your final answer.`;
 
       if (toolCall) {
         // Validate tool is allowed
-        if (!this.registry.canUseTool(def.id, toolCall.tool)) {
+        if (!this.registry.canUseTool(def.id, toolCall.tool) || !this.tools.isAllowed(toolCall.tool, req.role)) {
           throw new Error(`Agent ${def.id} is not permitted to call tool: ${toolCall.tool}`);
         }
         if (this.registry.isActionProhibited(def.id, toolCall.tool)) {
@@ -131,7 +131,9 @@ Return a JSON object as your final answer.`;
         // Check risk
         const riskLevel = this.tools.getRiskLevel(toolCall.tool);
         const riskOrder = ['R0', 'R1', 'R2', 'R3', 'R4'];
-        if (riskOrder.indexOf(riskLevel) > riskOrder.indexOf(def.riskLimit)) {
+        if (!riskOrder.includes(riskLevel) || !riskOrder.includes(def.riskLimit)) throw new Error('UNKNOWN_RISK_LEVEL');
+        if (riskLevel === 'R4') throw new Error('FORBIDDEN_AGENT_ACTION');
+        if (riskLevel === 'R3' || riskOrder.indexOf(riskLevel) > riskOrder.indexOf(def.riskLimit)) {
           // Create approval request instead of executing
           const ctx = {
             operationId: run.id, correlationId: run.correlationId, tenantId: req.tenantId,

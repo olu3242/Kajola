@@ -1,9 +1,16 @@
-import type { FlowAuditEntry, FlowCallbackExpectation, FlowDeadLetter, FlowDefinition, FlowInstance, FlowReceipt, FlowTimer } from './model';
+import type { FlowAuditEntry, FlowCallbackExpectation, FlowDeadLetter, FlowDefinition, FlowEvent, FlowInstance, FlowReceipt, FlowTimer } from './model';
+
+/** Written in the same transaction as the graph, including newly created step IDs. */
+export interface FlowTransition {
+  audit: FlowAuditEntry[];
+  event?: FlowEvent;
+  lease?: { stepId: string; owner: string; attempt: number };
+}
 
 export interface FlowRepository {
   registerDefinition(definition: FlowDefinition): Promise<void>;
   getDefinition(key: string, version: number): Promise<FlowDefinition | undefined>;
-  saveInstance(instance: FlowInstance, expectedVersion?: number): Promise<void>;
+  saveInstance(instance: FlowInstance, expectedVersion?: number, transition?: FlowTransition): Promise<void>;
   getInstance(id: string): Promise<FlowInstance | undefined>;
   findInstances(input: { workflowId?: string; tenantId?: string | null; status?: string }): Promise<FlowInstance[]>;
   appendAudit(entry: FlowAuditEntry): Promise<void>;
@@ -45,12 +52,18 @@ export class InMemoryFlowRepository implements FlowRepository {
     return value ? copy(value) : undefined;
   }
 
-  async saveInstance(instance: FlowInstance, expectedVersion?: number) {
+  async saveInstance(instance: FlowInstance, expectedVersion?: number, transition?: FlowTransition) {
     const existing = this.instances.get(instance.id);
-    if (existing && expectedVersion !== undefined && existing.version !== expectedVersion) {
+    if (existing?.version !== expectedVersion) {
       throw new Error('FLOW_VERSION_CONFLICT');
     }
     this.instances.set(instance.id, copy(instance));
+    if (transition) this.audits.push(...copy(transition.audit));
+    if (transition?.event) {
+      const { eventId, eventType } = transition.event;
+      await this.saveReceipt({ flowInstanceId: instance.id, eventId, receivedAt: instance.updatedAt });
+      await this.resolveCallbackExpectation(instance.id, eventType, eventId);
+    }
   }
 
   async getInstance(id: string) {

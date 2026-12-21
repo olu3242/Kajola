@@ -1,11 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { isDurableMode, isLocalMode, runtimeConfigurationErrors, runtimeMode } from '@/lib/local-mode';
 import { getRuntimeUser } from '@/lib/server-auth';
+import { workerIdentity } from '../internal/flow-worker/identity';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const requiredSchemaVersion = '20260905000000_r3_r8_vertical_convergence';
+const requiredSchemaVersion = '20261221030000_execution_recovery';
 
 async function authorized(req: NextRequest) {
   const probeToken = process.env.READINESS_PROBE_TOKEN;
@@ -34,14 +35,17 @@ export async function GET(req: NextRequest) {
   const baseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!;
   const headers = { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` };
-  const checks: Record<string, 'READY' | 'BLOCKED' | 'DEGRADED' | 'UNAVAILABLE' | 'LOCAL_ONLY'> = {};
+  const checks: Record<string, 'READY' | 'BLOCKED' | 'DEGRADED' | 'UNAVAILABLE' | 'LOCAL_ONLY' | 'OPTIONAL'> = {};
   const details: Record<string, unknown> = {};
+  const target = workerIdentity();
+  details.worker_target = target;
+  checks.worker_target = target && process.env.FLOW_WORKER_TOKEN ? 'READY' : 'BLOCKED';
 
   try {
-    const [schemaRows, flowRows, workerRows, timerRows, outboxRows, deadLetterRows, recoveryRows, settlementRows, reconciliationRows, automationRows] = await Promise.all([
+    const [schemaRows, flowRows, workerRows, timerRows, outboxRows, deadLetterRows, recoveryRows, settlementRows, reconciliationRows, automationRows, messages, eventFailures] = await Promise.all([
       dbFetch(`${baseUrl}/rest/v1/runtime_schema_versions?version=eq.${requiredSchemaVersion}&select=version&limit=1`, headers),
       dbFetch(`${baseUrl}/rest/v1/flow_instances?select=id&limit=1`, headers),
-      dbFetch(`${baseUrl}/rest/v1/runtime_worker_heartbeats?worker_type=eq.flow-workflow&select=worker_id,heartbeat_at,deployment_sha&order=heartbeat_at.desc&limit=1`, headers),
+      dbFetch(`${baseUrl}/rest/v1/runtime_worker_heartbeats?worker_type=eq.flow-workflow&runtime_mode=eq.${runtimeMode}&select=worker_id,heartbeat_at,deployment_sha&order=heartbeat_at.desc&limit=1`, headers),
       dbFetch(`${baseUrl}/rest/v1/flow_timers?status=eq.SCHEDULED&wake_at=lte.${encodeURIComponent(new Date().toISOString())}&select=id&limit=100`, headers),
       dbFetch(`${baseUrl}/rest/v1/system_events?status=eq.pending&select=id,created_at&order=created_at.asc&limit=100`, headers),
       dbFetch(`${baseUrl}/rest/v1/workflow_dead_letters?status=eq.OPEN&select=id,created_at&order=created_at.asc&limit=100`, headers),
@@ -49,15 +53,24 @@ export async function GET(req: NextRequest) {
       dbFetch(`${baseUrl}/rest/v1/settlements?status=in.(ELIGIBLE,QUEUED,PROCESSING,FAILED,RETRY_REQUIRED,HELD)&select=id,created_at&limit=100`, headers),
       dbFetch(`${baseUrl}/rest/v1/reconciliation_exceptions?state=in.(OPEN,INVESTIGATING)&select=id,created_at&limit=100`, headers),
       dbFetch(`${baseUrl}/rest/v1/automation_runs?status=in.(pending,running,failed,dead)&select=id,created_at&limit=100`, headers),
+      dbFetch(`${baseUrl}/rest/v1/notifications?status=in.(QUEUED,RETRYING,DEAD_LETTER)&or=(next_attempt_at.is.null,next_attempt_at.lte.${encodeURIComponent(new Date().toISOString())})&select=id,status&limit=100`, headers),
+      dbFetch(`${baseUrl}/rest/v1/system_events?or=(status.eq.failed,orchestration_status.eq.DEAD_LETTER)&select=id&limit=100`, headers),
     ]);
     checks.database = 'READY';
     checks.migration_state = schemaRows.length === 1 ? 'READY' : 'BLOCKED';
     checks.orchestration_repository = flowRows ? 'READY' : 'BLOCKED';
     const heartbeat = workerRows[0] as { heartbeat_at?: string; deployment_sha?: string } | undefined;
     const heartbeatAge = heartbeat?.heartbeat_at ? Date.now() - new Date(heartbeat.heartbeat_at).getTime() : Number.POSITIVE_INFINITY;
-    checks.worker = !heartbeat ? 'UNAVAILABLE' : heartbeatAge <= 120_000 ? 'READY' : 'DEGRADED';
+    const sha = process.env.DEPLOYMENT_SHA ?? process.env.VERCEL_GIT_COMMIT_SHA;
+    checks.worker = !heartbeat ? 'UNAVAILABLE' : heartbeatAge >= 0 && heartbeatAge <= 120_000
+      && sha && heartbeat.deployment_sha === sha ? 'READY' : 'DEGRADED';
     checks.timers = timerRows.length < 100 ? 'READY' : 'DEGRADED';
-    checks.outbox = outboxRows.length < 100 ? 'READY' : 'DEGRADED';
+    checks.outbox = outboxRows.length < 100 && !eventFailures.length ? 'READY' : 'DEGRADED';
+    checks.notifications = runtimeMode !== 'sandbox' ? 'BLOCKED' : messages.length < 100
+      && !messages.some((row) => (row as {status: string}).status === 'DEAD_LETTER') ? 'READY' : 'DEGRADED';
+    details.notification_channel = runtimeMode === 'sandbox' ? 'sandbox_in_app' : 'disabled';
+    details.notification_backlog_sample_count = messages.length;
+    details.failed_event_sample_count = eventFailures.length;
     checks.dead_letters = deadLetterRows.length === 0 ? 'READY' : 'DEGRADED';
     checks.recovery = recoveryRows.length < 100 ? 'READY' : 'DEGRADED';
     checks.settlement = settlementRows.length < 100 ? 'READY' : 'DEGRADED';
@@ -84,13 +97,17 @@ export async function GET(req: NextRequest) {
     checks.settlement = 'UNAVAILABLE';
     checks.reconciliation = 'UNAVAILABLE';
     checks.automation = 'UNAVAILABLE';
+    checks.notifications = 'UNAVAILABLE';
     details.dependency_error = error instanceof Error ? error.message : 'DEPENDENCY_UNAVAILABLE';
   }
 
-  checks.paystack = process.env.PAYSTACK_SECRET_KEY && process.env.PAYSTACK_PUBLIC_KEY ? 'READY' : 'BLOCKED';
-  checks.notifications = (process.env.TERMII_API_KEY && process.env.TERMII_SENDER_ID) || (process.env.AT_API_KEY && process.env.AT_USERNAME) ? 'READY' : 'BLOCKED';
-  checks.agentic = process.env.ANTHROPIC_API_KEY ? 'READY' : 'BLOCKED';
-  const ready = Object.values(checks).every((value) => value === 'READY');
+  // Configuration evidence only. Payment verification and model execution
+  // require their own external certification and are never sent by a probe.
+  checks.paystack = runtimeMode === 'sandbox' && process.env.PAYSTACK_SECRET_KEY?.startsWith('sk_test_')
+    && process.env.PAYSTACK_PUBLIC_KEY?.startsWith('pk_test_') ? 'READY' : 'BLOCKED';
+  details.payment_evidence = 'configuration_only';
+  checks.agentic = process.env.KAJOLA_REQUIRE_AI !== 'true' ? 'OPTIONAL' : process.env.ANTHROPIC_API_KEY ? 'READY' : 'BLOCKED';
+  const ready = Object.values(checks).every((value) => value === 'READY' || value === 'OPTIONAL');
   return NextResponse.json({
     status: ready ? 'READY' : Object.values(checks).some((value) => value === 'UNAVAILABLE' || value === 'BLOCKED') ? 'BLOCKED' : 'DEGRADED', mode: runtimeMode, checks, details,
     errors: ready ? [] : [...configuration, 'DEPENDENCY_UNAVAILABLE'],
@@ -99,7 +116,7 @@ export async function GET(req: NextRequest) {
 }
 
 async function dbFetch(url: string, headers: Record<string, string>) {
-  const response = await fetch(url, { headers, cache: 'no-store', signal: AbortSignal.timeout(4000) });
+  const response = await fetch(url, { headers, redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(4000) });
   if (!response.ok) throw new Error(`SUPABASE_${response.status}`);
   return await response.json() as unknown[];
 }

@@ -1,5 +1,15 @@
 import type { WorkflowDefinition } from '@kajola/contracts';
 
+/** Policy used by the catalog and by the durable booking graph. PostgreSQL
+ * owns the actual hold deadline and the conditional release transaction. */
+export const BOOKING_HOLD_MS = 5 * 60 * 1000;
+export function futureBookingReminders(startsAt: string, now = Date.now()) {
+  const start = Date.parse(startsAt);
+  if (!Number.isFinite(start)) throw new Error('PERMANENT:INVALID_BOOKING_TIME');
+  return [24, 2].map((hours) => ({ hours, dueAt: new Date(start - hours * 3600000) }))
+    .filter(({ dueAt }) => dueAt.getTime() > now);
+}
+
 export const WF_BOOKING_CONFIRM: WorkflowDefinition = {
   id: 'wfd_booking_confirm_v1',
   name: 'wf_booking_confirm_appointment_v1',
@@ -22,7 +32,10 @@ export const WF_HOLD_EXPIRE: WorkflowDefinition = {
   description: 'Releases a slot hold when the timer expires',
   active: true,
   steps: [
-    { id: 'wait_expiry',   name: 'Wait Until Expiry', type: 'timer', timerMs: (ctx) => Number(ctx.state.holdDurationMs ?? 15 * 60 * 1000), onFailure: 'stop' },
+    { id: 'wait_expiry',   name: 'Wait Until Expiry', type: 'timer', timerMs: (ctx) => {
+      const deadline = Date.parse(String(ctx.state.heldUntil ?? ''));
+      return Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : BOOKING_HOLD_MS;
+    }, onFailure: 'stop' },
     { id: 'check_state',   name: 'Check Booking State', type: 'condition', condition: (ctx) => ctx.state.bookingStatus === 'held', onFailure: 'skip' },
     { id: 'cancel_booking', name: 'Cancel Booking',    type: 'command', command: 'CancelBooking', onFailure: 'skip' },
     { id: 'notify',        name: 'Notify Customer',    type: 'notification', onFailure: 'skip' },

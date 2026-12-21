@@ -180,7 +180,7 @@ async function sendNotificationAction(supabase: SupabaseClient, event: any, conf
   const body = (config.body as string) ?? `An automation event was triggered for ${event.event_type}.`;
   const payload = config.payload ?? { event: event.event_type };
 
-  const { error } = await supabase.from('notifications').insert({
+  const { error } = await supabase.from('notifications').upsert({
     tenant_id: event.tenant_id,
     user_id,
     channel,

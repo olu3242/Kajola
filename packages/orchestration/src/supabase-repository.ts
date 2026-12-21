@@ -1,6 +1,6 @@
 import type { ActorReference } from './contracts';
 import type { FlowAuditEntry, FlowCallbackExpectation, FlowCheckpoint, FlowDeadLetter, FlowDefinition, FlowInstance, FlowReceipt, FlowStepInstance, FlowTimer } from './model';
-import type { FlowRepository } from './repository';
+import type { FlowRepository, FlowTransition } from './repository';
 
 export interface SupabaseRepositoryOptions {
   url: string;
@@ -79,9 +79,10 @@ export class SupabaseOrchestrationRepository implements FlowRepository {
       if (stableStringify(existing) !== stableStringify(definition)) throw new Error(`Active flow definition ${definition.key}@${definition.version} is immutable`);
       return;
     }
+    // PostgREST uses the composite primary key (flow_key, version) by default.
     await this.request('/rest/v1/flow_definitions', {
       method: 'POST',
-      headers: { Prefer: 'return=minimal' },
+      headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' },
       body: JSON.stringify({
         flow_key: definition.key,
         version: definition.version,
@@ -99,10 +100,10 @@ export class SupabaseOrchestrationRepository implements FlowRepository {
     return rows[0]?.definition;
   }
 
-  async saveInstance(instance: FlowInstance, expectedVersion?: number) {
-    await this.request('/rest/v1/rpc/persist_flow_instance', {
+  async saveInstance(instance: FlowInstance, expectedVersion?: number, transition?: FlowTransition) {
+    await this.request('/rest/v1/rpc/commit_flow_transition', {
       method: 'POST',
-      body: JSON.stringify({ instance_payload: instance, expected_version: expectedVersion ?? null }),
+      body: JSON.stringify({ instance_payload: instance, expected_version: expectedVersion ?? null, transition: transition ?? {} }),
     });
   }
 
@@ -236,6 +237,7 @@ export class SupabaseOrchestrationRepository implements FlowRepository {
 
   private async request<T = unknown>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await this.fetcher(`${this.url}${path}`, {
+      redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(8000),
       ...init,
       headers: {
         apikey: this.key,
@@ -246,8 +248,9 @@ export class SupabaseOrchestrationRepository implements FlowRepository {
     });
     if (!response.ok) {
       const detail = await response.text();
-      if (response.status === 409 && detail.includes('FLOW_VERSION_CONFLICT')) throw new Error('FLOW_VERSION_CONFLICT');
-      throw new Error(`SUPABASE_ORCHESTRATION_${response.status}: ${detail}`);
+      if (detail.includes('FLOW_VERSION_CONFLICT')) throw new Error('FLOW_VERSION_CONFLICT');
+      if (detail.includes('FLOW_LEASE_LOST')) throw new Error('FLOW_LEASE_LOST');
+      throw new Error(`SUPABASE_ORCHESTRATION_${response.status}`);
     }
     if (response.status === 204) return undefined as T;
     const text = await response.text();

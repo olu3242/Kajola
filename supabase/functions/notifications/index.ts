@@ -24,7 +24,9 @@ serve(async (req: Request) => {
 
 async function listNotifications(supabase: ReturnType<typeof createSupabaseClient>, auth: any, params: URLSearchParams) {
   const isRead = params.get('is_read');
-  let query = supabase.from('notifications').select('*').eq('user_id', auth.sub).order('created_at', { ascending: false });
+  let query = supabase.from('notifications').select('id,channel,title,body,payload,is_read,delivered_at,created_at')
+    .eq('tenant_id', auth.tenant_id).eq('user_id', auth.sub).eq('status', 'DELIVERED')
+    .lte('delivered_at', new Date().toISOString()).order('delivered_at', { ascending: false });
   if (isRead === 'true') query = query.eq('is_read', true);
   if (isRead === 'false') query = query.eq('is_read', false);
   const { data, error } = await query.limit(100);
@@ -35,8 +37,11 @@ async function listNotifications(supabase: ReturnType<typeof createSupabaseClien
 async function markNotificationRead(supabase: ReturnType<typeof createSupabaseClient>, auth: any, notificationId: string) {
   const { data, error } = await supabase
     .from('notifications')
-    .update({ is_read: true, delivered_at: new Date().toISOString() })
+    .update({ is_read: true })
     .eq('id', notificationId)
+    .eq('tenant_id', auth.tenant_id)
+    .eq('status', 'DELIVERED')
+    .lte('delivered_at', new Date().toISOString())
     .eq('user_id', auth.sub)
     .select('*')
     .single();

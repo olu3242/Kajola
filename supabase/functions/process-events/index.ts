@@ -1,6 +1,7 @@
 import { serve, json, errorResponse, createSupabaseClient, handleError } from '../_shared.ts';
-import { executeAction, matchConditions, normalizeActions } from '../automation_helpers.ts';
+import { matchConditions, normalizeActions } from '../automation_helpers.ts';
 import { runtimeRetryDecision } from '../runtime_helpers.ts';
+import { sandboxAction } from './policy.ts';
 
 type SystemEvent = {
   id: string;
@@ -9,6 +10,8 @@ type SystemEvent = {
   payload: Record<string, unknown>;
   status: string;
   retry_count: number;
+  automation_lease: string;
+  correlation_id: string;
   created_at: string;
 };
 
@@ -36,9 +39,13 @@ const legacyEventAliases: Record<string, string> = {
 
 serve(async (req: Request) => {
   try {
-    if (req.method !== 'GET') return errorResponse('Method not allowed', 405);
+    const worker = Deno.env.get('FLOW_WORKER_TOKEN');
+    if (!worker || req.headers.get('x-kajola-worker-token') !== worker || Deno.env.get('KAJOLA_RUNTIME_MODE') !== 'sandbox') {
+      return errorResponse('Not found', 404);
+    }
+    if (req.method !== 'POST') return errorResponse('Method not allowed', 405);
     const url = new URL(req.url);
-    const limit = Math.min(Number(url.searchParams.get('limit') ?? 25), 100);
+    const limit = Math.max(1, Math.min(Math.floor(Number(url.searchParams.get('limit'))) || 10, 50));
     const supabase = createSupabaseClient();
     return await processPendingEvents(supabase, limit);
   } catch (err) {
@@ -47,13 +54,7 @@ serve(async (req: Request) => {
 });
 
 async function processPendingEvents(supabase: ReturnType<typeof createSupabaseClient>, limit: number) {
-  const { data: events, error } = await supabase
-    .from('system_events')
-    .select('*')
-    .eq('status', 'pending')
-    .lt('retry_count', 3)
-    .order('created_at', { ascending: true })
-    .limit(limit);
+  const { data: events, error } = await supabase.rpc('claim_automation_events', { batch_size: limit });
 
   if (error) throw new Error(error.message);
   if (!events || events.length === 0) return json({ processed: 0, failed: 0 });
@@ -62,8 +63,13 @@ async function processPendingEvents(supabase: ReturnType<typeof createSupabaseCl
   let failed = 0;
 
   for (const event of events as SystemEvent[]) {
-    const result = await processEvent(supabase, event);
-    if (result === 'failed') failed += 1;
+    try {
+      const result = await processEvent(supabase, event);
+      if (result === 'failed') failed += 1;
+    } catch {
+      await updateEventStatus(supabase, event, 'failed', 'AUTOMATION_UNAVAILABLE');
+      failed += 1;
+    }
     processed += 1;
   }
 
@@ -71,27 +77,21 @@ async function processPendingEvents(supabase: ReturnType<typeof createSupabaseCl
 }
 
 async function processEvent(supabase: ReturnType<typeof createSupabaseClient>, event: SystemEvent) {
-  const { data: lock, error: lockError } = await supabase
-    .from('system_events')
-    .update({ status: 'processing' })
-    .eq('id', event.id)
-    .eq('status', 'pending')
-    .select('id');
-
-  if (lockError) throw new Error(lockError.message);
-  if (!lock || lock.length === 0) {
-    return 'skipped';
+  if (event.retry_count >= 3) {
+    await updateEventStatus(supabase, event, 'failed', 'LEASE_EXHAUSTED');
+    return 'failed';
   }
 
   const ruleEvents = [event.event_type, legacyEventAliases[event.event_type]].filter(Boolean) as string[];
   const { data: rules, error: rulesError } = await supabase
     .from('automation_rules')
     .select('*')
+    .eq('tenant_id', event.tenant_id)
     .in('trigger_event', ruleEvents)
     .eq('is_active', true);
 
   if (rulesError) {
-    await updateEventStatus(supabase, event, 'failed', rulesError.message);
+    await updateEventStatus(supabase, event, 'failed', 'RULE_LOOKUP_FAILED');
     return 'failed';
   }
 
@@ -111,7 +111,7 @@ async function processEvent(supabase: ReturnType<typeof createSupabaseClient>, e
     }
   }
 
-  await updateEventStatus(supabase, event, anyFailures ? 'failed' : 'processed');
+  await updateEventStatus(supabase, event, anyFailures ? 'failed' : 'processed', anyFailures ? 'ACTION_FAILED' : undefined);
   return anyFailures ? 'failed' : 'processed';
 }
 
@@ -119,7 +119,7 @@ async function processRule(supabase: ReturnType<typeof createSupabaseClient>, ev
   const actions = normalizeActions(rule);
   if (actions.length === 0) return 'skipped';
 
-  const { data: existingRun } = await supabase
+  const { data: existingRun, error: readError } = await supabase
     .from('automation_runs')
     .select('*')
     .eq('event_id', event.id)
@@ -127,6 +127,7 @@ async function processRule(supabase: ReturnType<typeof createSupabaseClient>, ev
     .eq('status', 'completed')
     .maybeSingle();
 
+  if (readError) throw new Error('RUN_LOOKUP_FAILED');
   if (existingRun) return 'skipped';
 
   const { data: runData, error: runError } = await supabase
@@ -137,10 +138,10 @@ async function processRule(supabase: ReturnType<typeof createSupabaseClient>, ev
         rule_id: rule.id,
         tenant_id: event.tenant_id,
         status: 'pending',
-        attempts: 1,
+        attempts: event.retry_count + 1,
         last_error: null
       },
-      { onConflict: ['event_id', 'rule_id'] }
+      { onConflict: 'event_id,rule_id' }
     )
     .select('*')
     .single();
@@ -157,7 +158,8 @@ async function processRule(supabase: ReturnType<typeof createSupabaseClient>, ev
     .eq('rule_id', rule.id)
     .eq('status', 'completed');
 
-  if (logs && !logsError) {
+  if (logsError) throw new Error('LOG_LOOKUP_FAILED');
+  if (logs) {
     for (const log of logs as Array<{ action_index: number }>) {
       successfulActionIndices.add(log.action_index);
     }
@@ -168,24 +170,37 @@ async function processRule(supabase: ReturnType<typeof createSupabaseClient>, ev
   for (let index = 0; index < actions.length; index += 1) {
     if (successfulActionIndices.has(index)) continue;
     const action = actions[index];
-    const actionKey = action.config?.action_key ? String(action.config.action_key) : `${action.action_type}_${index}`;
+    const actionKey = `${action.action_type}_${index}`;
 
     try {
-      await executeAction(supabase, event, action, runData.attempts, `automation:${event.tenant_id}:${event.id}:${rule.id}:${index}`);
-      await logAction(supabase, event, rule, index, action.action_type, actionKey, 'completed', null, runData.attempts);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await logAction(supabase, event, rule, index, action.action_type, actionKey, 'failed', message, runData.attempts);
+      const planned = sandboxAction(event, action);
+      if (planned) {
+        const recipient = planned.provider
+          ? await supabase.from('artisans').select('user_id').eq('tenant_id', event.tenant_id).eq('id', planned.recipient).single()
+          : await supabase.from('users').select('id').eq('tenant_id', event.tenant_id).eq('id', planned.recipient).eq('is_active',true).single();
+        if (recipient.error || !recipient.data) throw new Error('RECIPIENT_UNAVAILABLE');
+        const { error } = await supabase.from('notifications').upsert({
+          tenant_id: event.tenant_id, user_id: planned.provider ? recipient.data.user_id : recipient.data.id,
+          channel: 'in_app', status: 'QUEUED', title: planned.title, body: planned.body,
+          payload: { event: event.event_type, correlation_id: event.correlation_id }, source_event_id: event.id,
+          idempotency_key: `automation:${event.tenant_id}:${event.id}:${rule.id}:${index}`,
+        }, { onConflict: 'idempotency_key', ignoreDuplicates: true });
+        if (error) throw new Error('OUTBOX_UNAVAILABLE');
+      }
+      await logAction(supabase, event, rule, index, action.action_type, actionKey, planned ? 'completed' : 'skipped', null, runData.attempts);
+    } catch {
+      await logAction(supabase, event, rule, index, action.action_type, actionKey, 'failed', 'ACTION_FAILED', runData.attempts);
       ruleFailed = true;
       break;
     }
   }
 
-  await supabase.from('automation_runs').update({
+  const { error: finishError } = await supabase.from('automation_runs').update({
     status: ruleFailed ? 'failed' : 'completed',
     last_error: ruleFailed ? `Action failure on rule ${rule.id}` : null,
-    updated_at: new Date().toISOString()
+    executed_at: new Date().toISOString(), updated_at: new Date().toISOString()
   }).eq('id', runData.id);
+  if (finishError) throw new Error('RUN_SAVE_FAILED');
 
   return ruleFailed ? 'failed' : 'completed';
 }
@@ -197,13 +212,16 @@ async function updateEventStatus(supabase: ReturnType<typeof createSupabaseClien
   const retryCount = decision.retryCount;
   const nextStatus = decision.nextStatus;
   const delaySeconds = decision.delaySeconds;
-  await supabase.from('system_events').update({
+  const { error, data } = await supabase.from('system_events').update({
     status: nextStatus,
     retry_count: retryCount,
     error_message: errorMessage ?? null,
     processed_at: status === 'processed' || nextStatus === 'failed' ? new Date().toISOString() : null,
-    created_at: nextStatus === 'pending' ? new Date(Date.now() + delaySeconds * 1000).toISOString() : event.created_at
-  }).eq('id', event.id);
+    automation_lease: null,
+    automation_due: nextStatus === 'pending' ? new Date(Date.now() + delaySeconds * 1000).toISOString() : null
+  }).eq('id', event.id).eq('automation_lease', event.automation_lease).gt('automation_due',new Date().toISOString()).select('id');
+  if (error || !data?.length) throw new Error('EVENT_LEASE_LOST');
+  console.info('automation.outcome', { eventId: event.id, correlationId: event.correlation_id, retryCount, nextStatus });
   if (errorMessage) {
     await supabase.from('automation_runs').update({ last_error: errorMessage }).eq('event_id', event.id).eq('status', 'failed');
   }

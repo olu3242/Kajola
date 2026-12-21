@@ -10,6 +10,7 @@ import {
   type WorkflowAdapter,
 } from '@kajola/orchestration';
 import { createNotification, scheduleWorkflow } from './domain-runtime';
+import { futureBookingReminders } from '@kajola/workflow-os';
 import { store, type StoreBooking, type StoreDomainEvent, type StoreUser } from './store';
 
 export const BOOKING_FLOW_KEY = 'kajola.booking.fulfilment';
@@ -114,10 +115,11 @@ function createOrchestrator() {
   });
   handlers.register('booking.schedule_reminders', ({ context }: any) => {
     const event = context.lastEvent as FlowEvent | undefined;
-    const startsAt = new Date(String(context.startsAt));
-    scheduleWorkflow(event?.eventId ?? String(context.sourceEventId), 'appointment_reminder_24h', new Date(startsAt.getTime() - 24 * 60 * 60 * 1000));
-    scheduleWorkflow(event?.eventId ?? String(context.sourceEventId), 'appointment_reminder_2h', new Date(startsAt.getTime() - 2 * 60 * 60 * 1000));
-    return { reminders: 2 };
+    const reminders = futureBookingReminders(String(context.startsAt));
+    for (const { hours, dueAt } of reminders) {
+      scheduleWorkflow(event?.eventId ?? String(context.sourceEventId), `appointment_reminder_${hours}h`, dueAt);
+    }
+    return { reminders: reminders.length };
   });
   handlers.register('booking.request_review', ({ context }: any) => {
     createNotification(String(context.clientId), 'service.completed', { booking_id: context.bookingId, balance_due_kobo: context.balanceDueKobo });
