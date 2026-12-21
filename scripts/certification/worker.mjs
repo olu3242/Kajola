@@ -7,6 +7,20 @@ function requireCondition(value, code) {
   if (!value) throw new Error(code);
 }
 
+// Vercel may challenge an unsigned GET with a sign-in redirect. Inspect it
+// locally. Never follow a redirect or send any request to the sign-in URL.
+function previewChallenge(response, target) {
+  if ([401, 403].includes(response.status)) return true;
+  if (response.status !== 302) return false;
+  try {
+    const login = new URL(response.headers.get('location'));
+    return login.origin === 'https://vercel.com' && login.pathname === '/sso-api'
+      && !login.username && !login.password && !login.hash
+      && login.searchParams.getAll('url').length === 1 && login.searchParams.get('url') === target
+      && Boolean(login.searchParams.get('nonce'));
+  } catch { return false; }
+}
+
 export function workerConfig(env) {
   const target = env.KAJOLA_WORKER_ORIGIN ?? 'http://127.0.0.1:3000';
   const { origin, hostname, protocol } = new URL(target);
@@ -31,7 +45,7 @@ export async function runWorkerOnce(env, request = fetch, checkOnly = false) {
   if (!local) {
     // Require protection on this exact deployment before attaching any credentials.
     const challenge = await request(target, { redirect: 'manual', signal: AbortSignal.timeout(8000) });
-    requireCondition([401,403].includes(challenge.status), 'PREVIEW_PROTECTION_NOT_CONFIRMED');
+    requireCondition(previewChallenge(challenge, target), 'PREVIEW_PROTECTION_NOT_CONFIRMED');
     headers['x-vercel-protection-bypass'] = env.VERCEL_AUTOMATION_BYPASS_SECRET;
   }
   const probe = await request(target, {

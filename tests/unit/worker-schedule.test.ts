@@ -53,6 +53,27 @@ describe('private sandbox schedule without any real HTTP calls', () => {
     }
   });
 
+  it('recognizes only a sign-in challenge for the approved resource and never follows it', async () => {
+    const target = preview.KAJOLA_WORKER_ORIGIN + '/api/readiness';
+    const login = 'https://vercel.com/sso-api?nonce=test&url=' + encodeURIComponent(target);
+    for (const location of [login, login.replace('vercel.com','example.invalid'), login+'wrong', login+'&url=extra', '/']) {
+      let probes = 0;
+      const check = runWorkerOnce(preview, async (url: string, init: RequestInit) => {
+        expect(url).toBe(target);
+        if (!init.headers) {
+          expect(init.redirect).toBe('manual');
+          return new Response(null, { status:302, headers:{location} });
+        }
+        probes++;
+        expect(init.redirect).toBe('error');
+        return probe(workerIdentity(server));
+      }, true);
+      if (location === login) await expect(check).resolves.toMatchObject({ status:'IDENTITY_CHECKED' });
+      else await expect(check).rejects.toThrow('PREVIEW_PROTECTION_NOT_CONFIRMED');
+      expect(probes).toBe(location === login ? 1 : 0);
+    }
+  });
+
   it('accepts protected Preview only at the expected project, revision and database', async () => {
     let posts = 0;
     const mock = async (url: string, init: RequestInit) => {
