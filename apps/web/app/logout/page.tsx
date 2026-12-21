@@ -1,23 +1,19 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
 
 export default function LogoutPage() {
-  const [message, setMessage] = useState('Logging out…');
-  const router = useRouter();
-
+  const [error, setError] = useState(false);
   useEffect(() => {
     window.localStorage.removeItem('kajola_access_token');
     window.localStorage.removeItem('kajola_refresh_token');
-    setMessage('Logged out. Redirecting…');
-    const timer = window.setTimeout(() => router.push('/'), 800);
-    return () => window.clearTimeout(timer);
-  }, [router]);
-
-  return (
-    <main style={{ padding: 32, fontFamily: 'system-ui, sans-serif', maxWidth: 720, margin: '0 auto' }}>
-      <h1>{message}</h1>
-    </main>
-  );
+    fetch('/api/auth/logout', { method: 'POST', body: '{}' })
+      .then((response) => {
+        if (response.ok) window.location.replace('/');
+        else setError(true);
+      }).catch(() => setError(true));
+  }, []);
+  return <main className="kj-shell__main" role="status">{error
+    ? <>Could not sign out. <button onClick={() => window.location.reload()}>Try again</button></>
+    : 'Signing out…'}</main>;
 }

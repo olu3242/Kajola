@@ -35,8 +35,10 @@ foreach ($file in $files) {
   $versions[$version] = $true
 
   $sql = Get-Content -Raw -LiteralPath $file.FullName
+  # A privilege list such as REVOKE UPDATE, TRUNCATE ON ... performs no DML.
+  $statements = $sql -replace '(?i)\bREVOKE\s+(?:[A-Z_]+\s*,\s*)*TRUNCATE\s+ON\b', 'REVOKE ON'
   foreach ($pattern in $unsafePatterns) {
-    if ($sql -match $pattern -and !$AllowDestructive -and $sql -notmatch 'ALLOW_DESTRUCTIVE_MIGRATION') {
+    if ($statements -match $pattern -and !$AllowDestructive -and $sql -notmatch 'ALLOW_DESTRUCTIVE_MIGRATION') {
       throw "Unsafe migration operation in $($file.Name). Split safely or add ALLOW_DESTRUCTIVE_MIGRATION with rollback."
     }
   }

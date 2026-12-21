@@ -5,8 +5,9 @@ import { getProvider } from '@/lib/local-handlers';
 
 export async function GET(
   req: NextRequest,
-  { params }: { params: { artisanId: string } }
+  { params: pending }: { params: Promise<{ artisanId: string }> }
 ) {
+  const params = await pending;
   if (isLocalMode) {
     const artisan = getProvider(params.artisanId);
     if (!artisan) {

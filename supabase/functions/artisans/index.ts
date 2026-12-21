@@ -1,69 +1,44 @@
-import { serve, json, errorResponse, createSupabaseClient, handleError } from '../_shared.ts';
+import { serve, json, errorResponse, createSupabaseClient, pilotTenant, handleError, ApiError } from '../_shared.ts';
+import { matchesProvider, providerCard, serviceCard } from '../marketplace_contract.ts';
 
 serve(async (req: Request) => {
-  if (req.method !== 'GET') {
-    return errorResponse('Method not allowed', 405);
-  }
-
-  const url = new URL(req.url);
-  const artisanId = url.searchParams.get('id');
-
+  if (req.method !== 'GET') return errorResponse('Method not allowed', 405);
   try {
-    const supabase = createSupabaseClient();
-
-    if (artisanId) {
-      return await getArtisanById(supabase, artisanId);
+    const url = new URL(req.url);
+    const segments = url.pathname.split('/').filter(Boolean);
+    const [id, resource] = segments.slice(segments.lastIndexOf('artisans') + 1);
+    const artisanId = id || url.searchParams.get('id');
+    const db = createSupabaseClient();
+    const tenant = await pilotTenant(db);
+    let query = db.from('artisans')
+      .select('id,business_name,category,city,state,profile_photo_url,description,headline,rating,reviews_count,profile_media,artisan_stats(completed_jobs,avg_rating,total_reviews,trust_score),services!inner(id,name,price_cents,duration_minutes,category,description)')
+      .eq('tenant_id', tenant).eq('verified', true).eq('is_active', true).eq('onboarding_status', 'verified')
+      .eq('services.tenant_id', tenant).eq('services.status', 'published').eq('services.is_active', true)
+      .eq('services.currency', 'NGN').gte('services.price_cents', 100).order('created_at', { ascending: false });
+    if (artisanId) query = query.eq('id', artisanId);
+    // The invitation-only catalog is bounded. Apply filters before page slicing.
+    const { data, error } = await query.limit(100);
+    if (error) throw new ApiError('Catalog unavailable', 503);
+    if (artisanId && !data?.length) return errorResponse('Provider unavailable', 404);
+    if (artisanId && resource === 'services') return json({ services: data![0].services.map(serviceCard) });
+    if (artisanId && resource === 'reviews') {
+      const reviews = await db.from('reviews').select('id,rating,comment,created_at')
+        .eq('tenant_id', tenant).eq('artisan_id', artisanId).is('flagged_at', null).order('created_at', { ascending: false }).limit(50);
+      if (reviews.error) throw new ApiError('Reviews unavailable', 503);
+      return json({ reviews: reviews.data });
     }
-
-    return await listArtisans(supabase, url.searchParams);
-  } catch (err) {
-    return handleError(err);
+    if (resource) return errorResponse('Unknown provider resource', 404);
+    const cards = await Promise.all((data ?? []).map(async row => {
+      const inventory = await db.rpc('list_marketplace_slots', { target_tenant: tenant, target_artisan: row.id, row_limit: 1 });
+      if (inventory.error) throw new ApiError('Availability unavailable', 503);
+      return providerCard(row, inventory.data?.[0]?.start_at);
+    }));
+    if (artisanId) return json({ artisan: cards[0] });
+    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+    const results = cards.filter(card => matchesProvider(card, url.searchParams)).sort((a,b) => b.trust_score - a.trust_score);
+    return json({ artisans: results.slice(offset, offset + limit), related: false });
+  } catch (error) {
+    return handleError(error);
   }
 });
-
-async function listArtisans(supabase: ReturnType<typeof createSupabaseClient>, params: URLSearchParams) {
-  const category = params.get('category');
-  const search = params.get('search');
-  const city = params.get('city');
-  const limit = Number(params.get('limit') || 20);
-  const offset = Number(params.get('offset') || 0);
-
-  let query = supabase
-    .from('artisans')
-    .select('*, artisan_stats(*)')
-    .eq('verified', true)
-    .eq('is_active', true)
-    .eq('onboarding_status', 'verified')
-    .order('trust_score', { referencedTable: 'artisan_stats', ascending: false, nullsFirst: false })
-    .order('total_jobs', { referencedTable: 'artisan_stats', ascending: false, nullsFirst: false })
-    .order('created_at', { ascending: false })
-    .range(offset, offset + limit - 1);
-
-  if (category) query = query.ilike('category', `%${category}%`);
-  if (city) query = query.ilike('city', `%${city}%`);
-  if (search) query = query.or(`business_name.ilike.%${search}%,headline.ilike.%${search}%,description.ilike.%${search}%`);
-
-  const { data, error } = await query;
-  if (error) return errorResponse(error.message, 500);
-
-  return json({ artisans: (data ?? []).map(withTrustBadge) });
-}
-
-async function getArtisanById(supabase: ReturnType<typeof createSupabaseClient>, id: string) {
-  const { data, error } = await supabase.from('artisans').select('*, artisan_stats(*)').eq('id', id).single();
-  if (error || !data) return errorResponse('Artisan not found', 404);
-  return json({ artisan: withTrustBadge(data) });
-}
-
-function withTrustBadge(artisan: any) {
-  const stats = Array.isArray(artisan.artisan_stats) ? artisan.artisan_stats[0] : artisan.artisan_stats;
-  const trustScore = Number(stats?.trust_score ?? 0);
-  const baselineScore = artisan.verified && trustScore <= 0 ? 60 : trustScore;
-  const badges = [
-    artisan.verified && trustScore <= 0 ? 'New but Verified' : null,
-    baselineScore >= 90 ? 'Top Rated' : baselineScore >= 75 ? 'Reliable' : null,
-    Number(stats?.response_time_avg ?? 0) > 0 && Number(stats?.response_time_avg ?? 0) <= 15 ? 'Fast Responder' : null,
-    Number(stats?.total_jobs ?? 0) >= 25 ? 'Most Booked' : null
-  ].filter(Boolean);
-  return { ...artisan, stats: stats ?? null, trust_score: baselineScore, badges };
-}

@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { AppShell } from '../../components/shells';
 
 type Payment = {
   id: string;
@@ -20,13 +21,7 @@ export default function PaymentsPage() {
 
   useEffect(() => {
     async function load() {
-      const token = window.localStorage.getItem('kajola_access_token');
-      if (!token) {
-        setError('Sign in to view payment history');
-        setLoading(false);
-        return;
-      }
-      const res = await fetch('/api/payments/history', { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch('/api/payments/history');
       const data = await res.json();
       if (!res.ok) {
         setError(data.error ?? 'Unable to load payments');
@@ -35,16 +30,16 @@ export default function PaymentsPage() {
       }
       setLoading(false);
     }
-    load();
+    load().catch(() => { setError('Unable to load payments.'); setLoading(false); });
   }, []);
 
   return (
-    <main style={{ padding: 32, fontFamily: 'system-ui, sans-serif', maxWidth: 860, margin: '0 auto' }}>
+    <AppShell persona="customer" wide={false}>
       <h1>Payments</h1>
       {loading ? (
-        <p>Loading…</p>
+        <p role="status">Loading…</p>
       ) : error ? (
-        <p style={{ color: '#b91c1c' }}>{error}</p>
+        <p role="alert" style={{ color: '#b91c1c' }}>{error}</p>
       ) : payments.length === 0 ? (
         <p>No payments found.</p>
       ) : (
@@ -60,6 +55,6 @@ export default function PaymentsPage() {
           ))}
         </div>
       )}
-    </main>
+    </AppShell>
   );
 }

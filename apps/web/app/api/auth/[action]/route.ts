@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { edgeHeaders } from '@/lib/edge-headers';
 import { isLocalMode } from '@/lib/local-mode';
 import { handleLogin } from '@/lib/local-handlers';
 
@@ -13,43 +14,45 @@ const COOKIE_OPTS   = {
 };
 
 async function proxyToFunction(action: string, body: unknown, req: NextRequest) {
-  if (!FUNCTIONS_URL) {
-    return NextResponse.json({ error: 'Auth service not configured' }, { status: 500 });
+  if (!['signup', 'login', 'send-otp', 'logout', 'refresh'].includes(action)) {
+    return NextResponse.json({ error: 'Unknown auth action' }, { status: 404 });
   }
-
-  const upstream = await fetch(`${FUNCTIONS_URL}/auth/${action}`, {
-    method:  'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body:    JSON.stringify(body),
-  });
-
-  const data = await upstream.json().catch(() => ({ error: 'Invalid upstream response' }));
-  const res  = NextResponse.json(data, { status: upstream.status });
-
-  if (action === 'login' && upstream.ok && data.access_token) {
-    const sessionPayload = JSON.stringify({
-      access_token:  data.access_token,
-      refresh_token: data.refresh_token,
+  const clear = () => {
+    const response = NextResponse.json({ ok: true });
+    response.cookies.set(COOKIE_NAME, '', { ...COOKIE_OPTS, maxAge: 0 });
+    return response;
+  };
+  try {
+    if (!FUNCTIONS_URL) throw new Error('Auth unavailable');
+    if (action === 'logout' || action === 'refresh') {
+      const session = JSON.parse(req.cookies.get(COOKIE_NAME)?.value ?? '{}');
+      if (!session.refresh_token) return action === 'logout' ? clear() : NextResponse.json({ error: 'Sign in again' }, { status: 401 });
+      body = { refresh_token: session.refresh_token };
+    }
+    const upstream = await fetch(`${FUNCTIONS_URL}/auth/${action}`, {
+      method: 'POST', headers: edgeHeaders(), redirect: 'error', body: JSON.stringify(body),
+      cache: 'no-store', signal: AbortSignal.timeout(12000),
     });
-    res.cookies.set(COOKIE_NAME, sessionPayload, COOKIE_OPTS);
-
-    return NextResponse.json(
-      { ok: true, user: data.user },
-      { status: 200, headers: res.headers }
-    );
+    if (action === 'logout' && (upstream.ok || upstream.status === 401)) return clear();
+    const data = await upstream.json();
+    if (upstream.ok && data.access_token && data.refresh_token) {
+      const response = NextResponse.json({ ok: true, user: data.user });
+      response.cookies.set(COOKIE_NAME, JSON.stringify({
+        access_token: data.access_token, refresh_token: data.refresh_token, refresh_at: Date.now() + 14 * 60_000,
+      }), COOKIE_OPTS);
+      return response;
+    }
+    return NextResponse.json(data, { status: upstream.status });
+  } catch {
+    return NextResponse.json({ error: 'Authentication service unavailable' }, { status: 503 });
   }
-
-  if (action === 'logout') {
-    res.cookies.set(COOKIE_NAME, '', { ...COOKIE_OPTS, maxAge: 0 });
-  }
-
-  return res;
 }
 
 export async function POST(
   req: NextRequest,
-  { params }: { params: { action: string } }
+  { params: pending }: { params: Promise<{ action: string }> }
 ) {
+  const params = await pending;
   const action = params.action;
 
   if (isLocalMode) {
@@ -81,5 +84,5 @@ export async function POST(
     return NextResponse.json({ error: 'Unknown auth action' }, { status: 400 });
   }
 
-  return proxyToFunction(action, await req.json(), req);
+  return proxyToFunction(action, await req.json().catch(() => ({})), req);
 }

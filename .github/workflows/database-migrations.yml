@@ -6,35 +6,64 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      staging_restore_point:
+        description: Verified staging backup identifier (leave blank for validation only)
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   validate:
     name: Validate PR
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
+
+      - name: Check production web dependencies and critical workspace advisories
+        run: |
+          npm run security:web
+          npm audit --audit-level=critical
+
+      - name: Check Supabase functions
+        uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
+        with:
+          deno-version: v2.9.9
+      - run: deno check --no-config --lock=supabase/deno.lock --frozen supabase/functions/*/index.ts
 
       - name: TypeScript checks
-        run: |
-          echo "--- TS web ---"
-          npx tsc -p apps/web/tsconfig.json --noEmit
-          echo "--- TS mobile ---"
-          npx tsc -p apps/mobile/tsconfig.json --noEmit
-          echo "--- TS api ---"
-          npx tsc -p packages/api/tsconfig.json --noEmit
-          echo "--- TS OK ---"
+        run: npm run typecheck
 
       - name: Lint web
         run: npm -w @kajola/web run lint
+
+      - name: Run domain, API and execution tests
+        run: npm test
+      - name: Verify empty database, upgrade, restore, races and role isolation
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y postgresql-16 postgresql-16-postgis-3
+          PG_BIN=/usr/lib/postgresql/16/bin npm run test:postgres
+      - name: Build and test local browser journeys without retries
+        run: |
+          npm run build
+          npx --no-install playwright install --with-deps chromium --only-shell
+          npm run test:e2e
+      - name: Check release evidence register
+        run: npm run certify
 
       - name: Validate migrations
         shell: pwsh
@@ -61,44 +90,29 @@ jobs:
 
   deploy-staging:
     name: Deploy Staging
-    if: github.event_name == 'push'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.staging_restore_point != ''
     needs: validate
     runs-on: ubuntu-latest
     environment: staging
     steps:
-      - uses: actions/checkout@v4
-      - uses: supabase/setup-cli@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          version: latest
+          persist-credentials: false
+      - uses: supabase/setup-cli@1dedf2c611547ede7232d26866dd3c56ab903bbb
+        with:
+          version: 2.117.0
       - name: Deploy migrations to staging
         shell: pwsh
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_DB_PASSWORD: ${{ secrets.STAGING_SUPABASE_DB_PASSWORD }}
-        run: ./scripts/migrations/deploy.ps1 -Environment staging -ProjectRef "${{ secrets.STAGING_SUPABASE_PROJECT_REF }}"
-      - uses: actions/upload-artifact@v4
+          STAGING_REF: ${{ secrets.STAGING_SUPABASE_PROJECT_REF }}
+          KAJOLA_APPROVED_STAGE_REF: ${{ vars.KAJOLA_APPROVED_STAGE_REF }}
+          BACKUP_REFERENCE: ${{ inputs.staging_restore_point }}
+        run: ./scripts/migrations/deploy.ps1 -Environment staging -ProjectRef $env:STAGING_REF
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: staging-migration-backup-marker
           path: artifacts/migration-backups
 
-  deploy-production:
-    name: Deploy Production
-    if: github.event_name == 'push'
-    needs: deploy-staging
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - uses: actions/checkout@v4
-      - uses: supabase/setup-cli@v1
-        with:
-          version: latest
-      - name: Deploy migrations to production
-        shell: pwsh
-        env:
-          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
-          SUPABASE_DB_PASSWORD: ${{ secrets.PROD_SUPABASE_DB_PASSWORD }}
-        run: ./scripts/migrations/deploy.ps1 -Environment production -ProjectRef "${{ secrets.PROD_SUPABASE_PROJECT_REF }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: production-migration-backup-marker
-          path: artifacts/migration-backups
+  # Production promotion requires a separate reviewed release.

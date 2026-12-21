@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useRef, useCallback } from 'react';
+import { KajolaLogoLink } from '../components/ui';
 
 const EXAMPLE_PROMPTS = [
   {
@@ -126,7 +127,7 @@ function MarkdownBlock({ text }: { text: string }) {
     if (/^#{1,6}\s/.test(line)) {
       const level = line.match(/^(#{1,6})/)?.[1].length ?? 1;
       const content = line.replace(/^#{1,6}\s+/, '');
-      const Tag = `h${Math.min(level + 1, 6)}` as keyof JSX.IntrinsicElements;
+      const Tag = (['h2', 'h3', 'h4', 'h5', 'h6'] as const)[Math.min(level - 1, 4)];
       elements.push(
         <Tag key={key++} style={{ marginTop: level === 1 ? 28 : 18, marginBottom: 6, lineHeight: 1.3, fontWeight: 700, color: level <= 2 ? '#C8911A' : 'inherit' }}>
           {renderInline(content)}
@@ -244,7 +245,7 @@ export default function GeneratePage() {
 
       {/* Nav */}
       <nav style={{ position: 'sticky', top: 0, zIndex: 50, background: 'rgba(13,19,33,.85)', backdropFilter: 'blur(12px)', borderBottom: '1px solid #232E48', padding: '0 24px', height: 56, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <a href="/" style={{ fontFamily: 'monospace', fontWeight: 900, letterSpacing: '-.04em', fontSize: 18, color: '#C8911A' }}>Kajola</a>
+        <KajolaLogoLink className="kj-generator-logo" />
         <span style={{ fontSize: 12, color: '#7A8299', fontFamily: 'monospace' }}>Architecture Generator</span>
       </nav>
 

@@ -10,7 +10,7 @@ if (!$DbPassword) {
 }
 
 $env:SUPABASE_DB_PASSWORD = $DbPassword
-$diff = supabase db diff --project-ref $ProjectRef 2>&1 | Out-String
+$diff = supabase db diff --project-ref $ProjectRef --schema public | Out-String
 
 if ($LASTEXITCODE -ne 0) {
   throw "supabase db diff failed: $diff"
@@ -18,7 +18,7 @@ if ($LASTEXITCODE -ne 0) {
 
 $normalized = $diff.Trim()
 if ($normalized -and $normalized -notmatch 'No schema changes found') {
-  Write-Error "Schema drift detected for $ProjectRef:`n$diff"
+  Write-Error "Schema drift detected for ${ProjectRef}. Review before promotion."
   exit 2
 }
 

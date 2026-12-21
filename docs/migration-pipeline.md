@@ -25,14 +25,14 @@ pwsh ./scripts/migrations/validate.ps1
 `supabase db diff` must be empty before opening a PR.
 
 ## Staging and Production
-CI validates migrations on PR. Merge to `main` deploys to staging, checks drift, then deploys to production after the protected environment approval.
+CI validates migrations on pull requests. The pilot permits a manual staging dispatch on reviewed main after a verified restore point and a matching approved project reference. The staging job checks history, runs a dry run, applies and checks drift. The marker points to a backup created separately. This workflow has no production deployment job.
 
 Required GitHub secrets:
 - `SUPABASE_ACCESS_TOKEN`
 - `STAGING_SUPABASE_PROJECT_REF`
 - `STAGING_SUPABASE_DB_PASSWORD`
-- `PROD_SUPABASE_PROJECT_REF`
-- `PROD_SUPABASE_DB_PASSWORD`
+
+Set the approved staging reference independently in the staging environment variable `KAJOLA_APPROVED_STAGE_REF`. Supply a verified existing restore point as the manual dispatch input. Neither step authorizes a production deployment.
 
 ## Rollback
 - Prefer forward-fix migrations.

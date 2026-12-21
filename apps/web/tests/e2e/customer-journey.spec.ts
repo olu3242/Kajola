@@ -180,6 +180,9 @@ test.describe('Customer journey', () => {
     await page.goto(`/dashboard/bookings/${booking.id}`);
     await expect(page.getByTestId('submit-review-btn')).toBeVisible({ timeout: 5000 });
     await expect(page.getByTestId('submit-tip-btn')).toBeVisible();
+    await page.getByRole('button', { name: 'Book again', exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(`/discovery/ngozi-1/services/${serviceId}/slots$`));
+    await expect(page.getByRole('heading', { name: 'Pick a date and time' })).toBeVisible();
   });
 
   test('cancel booking from held state', async ({ context, page }) => {

@@ -2,7 +2,7 @@
   "compilerOptions": {
     "target": "ES2020",
     "module": "ESNext",
-    "lib": ["dom", "dom.iterable", "es2020"],
+    "lib": ["dom", "dom.iterable", "es2022"],
     "allowJs": false,
     "skipLibCheck": true,
     "strict": true,
@@ -22,7 +22,8 @@
       "@kajola/contracts":   ["packages/contracts/src"],
       "@kajola/runtime-os":  ["packages/runtime-os/src"],
       "@kajola/workflow-os": ["packages/workflow-os/src"],
-      "@kajola/agent-os":    ["packages/agent-os/src"]
+      "@kajola/agent-os":    ["packages/agent-os/src"],
+      "@kajola/orchestration": ["packages/orchestration/src"]
     }
   },
   "include": ["packages/**/*", "apps/**/*"],
@@ -30,6 +31,7 @@
     { "path": "packages/ui" },
     { "path": "packages/api" },
     { "path": "packages/db" },
-    { "path": "packages/automation" }
+    { "path": "packages/automation" },
+    { "path": "packages/orchestration" }
   ]
 }

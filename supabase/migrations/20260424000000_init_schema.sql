@@ -139,7 +139,7 @@ CREATE TABLE booking_slots (
   end_at TIMESTAMPTZ NOT NULL,
   status slot_status NOT NULL DEFAULT 'available',
   held_by_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
-  booking_id UUID REFERENCES bookings(id) ON DELETE SET NULL,
+  booking_id UUID,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   CHECK (end_at > start_at)
@@ -164,6 +164,10 @@ CREATE TABLE bookings (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Both sides of the slot/booking relationship must exist before linking them.
+ALTER TABLE booking_slots ADD CONSTRAINT booking_slots_booking_id_fkey
+  FOREIGN KEY (booking_id) REFERENCES bookings(id) ON DELETE SET NULL;
 
 -- Payments
 CREATE TABLE payments (

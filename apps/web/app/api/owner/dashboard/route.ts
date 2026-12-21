@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { forwardToFunctionWithQuery } from '../../_proxy';
 import { isLocalMode } from '@/lib/local-mode';
 import { ownerDashboard } from '@/lib/local-handlers';
 import { getSessionUser } from '@/lib/session';
@@ -12,6 +13,5 @@ export async function GET(req: NextRequest) {
     }
     return NextResponse.json(ownerDashboard(user));
   }
-  // No upstream equivalent yet — owner dashboard is local-only for now
-  return NextResponse.json({ error: 'Owner dashboard not available in remote mode' }, { status: 501 });
+  return forwardToFunctionWithQuery('business-onboarding/dashboard', req);
 }
