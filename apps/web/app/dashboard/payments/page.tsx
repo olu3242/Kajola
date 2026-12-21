@@ -20,13 +20,7 @@ export default function PaymentsPage() {
 
   useEffect(() => {
     async function load() {
-      const token = window.localStorage.getItem('kajola_access_token');
-      if (!token) {
-        setError('Sign in to view payment history');
-        setLoading(false);
-        return;
-      }
-      const res = await fetch('/api/payments/history', { headers: { Authorization: `Bearer ${token}` } });
+      const res = await fetch('/api/payments/history');
       const data = await res.json();
       if (!res.ok) {
         setError(data.error ?? 'Unable to load payments');
@@ -35,7 +29,7 @@ export default function PaymentsPage() {
       }
       setLoading(false);
     }
-    load();
+    load().catch(() => { setError('Unable to load payments.'); setLoading(false); });
   }, []);
 
   return (

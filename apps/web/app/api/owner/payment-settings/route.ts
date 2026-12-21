@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { forwardToFunction } from '../../_proxy';
 import { getSessionUser } from '@/lib/session';
 import { isLocalMode } from '@/lib/local-mode';
 import { store } from '@/lib/store';
@@ -12,14 +13,14 @@ function ownerProvider(req: NextRequest) {
 }
 
 export async function GET(req: NextRequest) {
-  if (!isLocalMode) return NextResponse.json({ error: 'Payment settings are unavailable in remote mode' }, { status: 501 });
+  if (!isLocalMode) return forwardToFunction('business-onboarding/payment-settings', req);
   const provider = ownerProvider(req);
   if (!provider) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   return NextResponse.json({ policy: provider.payment_policy ?? DEFAULT_COMMERCE_POLICY });
 }
 
 export async function PUT(req: NextRequest) {
-  if (!isLocalMode) return NextResponse.json({ error: 'Payment settings are unavailable in remote mode' }, { status: 501 });
+  if (!isLocalMode) return forwardToFunction('business-onboarding/payment-settings', req);
   const provider = ownerProvider(req);
   if (!provider) return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
   const body = await req.json().catch(() => null) as Partial<CommercePolicy> | null;

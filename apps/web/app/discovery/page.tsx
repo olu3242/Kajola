@@ -21,7 +21,7 @@ function formatLocation(value: string) {
 
 function ProviderCard({ provider }: { provider: Provider }) {
   return <Link className="kj-card kj-card--interactive kj-provider-card" href={`/discovery/${provider.id}`} data-testid={`provider-card-${provider.id}`}>
-    <span className="kj-provider-card__image"><Image src={provider.image_url ?? '/landing/neighborhood-services.jpg'} alt={`${provider.business_name} profile`} fill sizes="112px" /></span>
+    <span className="kj-provider-card__image"><Image unoptimized={Boolean(provider.image_url?.startsWith('https://'))} src={provider.image_url ?? '/landing/neighborhood-services.jpg'} alt={`${provider.business_name} profile`} fill sizes="112px" /></span>
     <span><span className="kj-row"><h2>{provider.business_name}</h2>{provider.is_verified ? <span className="kj-badge kj-badge--success">✓ Verified</span> : null}</span><p>{provider.category} · {formatLocation(provider.city)}, {provider.state ?? 'Nigeria'}</p><span className="kj-provider-card__meta"><span>★ {provider.avg_rating.toFixed(1)} ({provider.total_reviews})</span><span>{provider.completed_jobs} completed</span><span>{provider.earliest_availability ? `Next ${new Date(provider.earliest_availability).toLocaleDateString('en-NG', { weekday: 'short', day: 'numeric', month: 'short' })}` : 'Contact for availability'}</span></span>{provider.available_services?.length ? <span className="kj-provider-card__services">{provider.available_services.map((service) => <span key={service}>{service}</span>)}</span> : null}</span>
     <span className="kj-price">{provider.starting_price_kobo ? <>From ₦{(provider.starting_price_kobo / 100).toLocaleString()}</> : 'View services'}<b>Book →</b></span>
   </Link>;
@@ -31,7 +31,8 @@ function DiscoveryResults() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const [providers, setProviders] = useState<Provider[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedQuery, setLoadedQuery] = useState<string | null>(null);
+  const loading = loadedQuery !== searchParams.toString();
   const [error, setError] = useState('');
   const [related, setRelated] = useState(false);
   const [city, setCity] = useState(searchParams.get('city') ?? '');
@@ -52,8 +53,7 @@ function DiscoveryResults() {
     if (available) params.set('available', available);
     const nextQuery = params.toString();
     if (searchParams.toString() !== nextQuery) router.replace(`/discovery${nextQuery ? `?${nextQuery}` : ''}`, { scroll: false });
-    setLoading(true); setError('');
-    fetch(`/api/artisans?${nextQuery}`, { signal: controller.signal }).then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.error ?? 'Could not load providers.'); setProviders((data.artisans ?? []).filter((provider: Provider) => !available || provider.earliest_availability)); setRelated(Boolean(data.related)); }).catch((reason) => { if (reason.name !== 'AbortError') setError(reason instanceof Error ? reason.message : 'Could not load providers.'); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    fetch(`/api/artisans?${nextQuery}`, { signal: controller.signal }).then(async (response) => { const data = await response.json(); if (!response.ok) throw new Error(data.error ?? 'Could not load providers.'); setError(''); setProviders((data.artisans ?? []).filter((provider: Provider) => !available || provider.earliest_availability)); setRelated(Boolean(data.related)); }).catch((reason) => { if (reason.name !== 'AbortError') setError(reason instanceof Error ? reason.message : 'Could not load providers.'); }).finally(() => { if (!controller.signal.aborted) setLoadedQuery(nextQuery); });
     return () => controller.abort();
   }, [available, category, city, maxPrice, query, rating, router, searchParams]);
 

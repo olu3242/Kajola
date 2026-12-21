@@ -42,11 +42,11 @@ export default function ProviderDetailPage() {
     <PublicShell>
       <nav className="kj-breadcrumb" aria-label="Breadcrumb"><Link href="/discovery">Discovery</Link><span>/</span><span aria-current="page">{provider.business_name}</span></nav>
       <section className="kj-profile-hero">
-        <div className="kj-profile-hero__image"><Image src={provider.image_url ?? '/landing/neighborhood-services.jpg'} alt={`${provider.business_name} profile`} fill priority sizes="180px" /></div>
+        <div className="kj-profile-hero__image"><Image unoptimized={Boolean(provider.image_url?.startsWith('https://'))} src={provider.image_url ?? '/landing/neighborhood-services.jpg'} alt={`${provider.business_name} profile`} fill priority sizes="180px" /></div>
         <div><div className="kj-row"><p className="kj-page-header__eyebrow">{provider.category}</p>{provider.is_verified ? <Badge tone="success">✓ Verified</Badge> : null}</div><h1>{provider.business_name}</h1><p className="kj-muted">{formatCity(provider.city)}, {provider.state ?? 'Nigeria'} · ★ {provider.avg_rating.toFixed(1)} ({provider.total_reviews} reviews)</p><ButtonLink href={`/discovery/${id}/services`} data-testid="book-now-btn">Choose a service →</ButtonLink></div>
       </section>
 
-      {provider.gallery_urls?.length ? <div className="kj-profile-gallery" aria-label={`${provider.business_name} gallery`}>{provider.gallery_urls.map((url, index) => <span key={`${url}-${index}`}><Image src={url} alt={`${provider.business_name} work sample ${index + 1}`} fill sizes="(max-width: 720px) 50vw, 360px" /></span>)}</div> : null}
+      {provider.gallery_urls?.length ? <div className="kj-profile-gallery" aria-label={`${provider.business_name} gallery`}>{provider.gallery_urls.map((url, index) => <span key={`${url}-${index}`}><Image unoptimized={url.startsWith('https://')} src={url} alt={`${provider.business_name} work sample ${index + 1}`} fill sizes="(max-width: 720px) 50vw, 360px" /></span>)}</div> : null}
 
       <div className="kj-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))' }}>
         <Card><p className="kj-page-header__eyebrow">About</p><h2 className="kj-heading-3">{provider.full_name}</h2><p className="kj-muted kj-small">{provider.about ?? `Primary professional · ${provider.completed_jobs} completed services`}</p>{provider.specialties?.length ? <p className="kj-small"><strong>Specialties:</strong> {provider.specialties.join(' · ')}</p> : null}</Card>

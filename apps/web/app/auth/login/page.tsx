@@ -2,14 +2,14 @@
 
 import Link from 'next/link';
 import { Suspense, useState } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { loginDestination } from '../../../lib/navigation';
+import { useSearchParams } from 'next/navigation';
 import { AuthShell } from '../../components/shells';
 import { Alert, Button, Field, Input } from '../../components/ui';
 
 function LoginForm() {
-  const router = useRouter();
   const searchParams = useSearchParams();
-  const redirectTo = searchParams.get('redirect') ?? '/discovery';
+  const redirectTo = searchParams.get('redirect');
   const [phone, setPhone] = useState('');
   const [otp, setOtp] = useState('');
   const [message, setMessage] = useState('');
@@ -38,12 +38,13 @@ function LoginForm() {
       const response = await fetch('/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: phone.trim(), otp_code: otp.trim() }) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? 'Login failed.');
-      router.replace(redirectTo);
+      // Start a new document after Set-Cookie. The old router may have prefetched a signed-out response.
+      window.location.replace(loginDestination(data.user.role, redirectTo));
     } catch (reason) { setMessageTone('error'); setMessage(reason instanceof Error ? reason.message : 'Network error — please try again.'); }
     finally { setLoading(false); }
   }
 
-  return <AuthShell><p className="kj-page-header__eyebrow">Customer access</p><h1>Sign in to Kajola</h1><p>Continue to your bookings and trusted local professionals.</p><form className="kj-form" onSubmit={handleSubmit}>
+  return <AuthShell><p className="kj-page-header__eyebrow">Account access</p><h1>Sign in to Kajola</h1><p>Continue to your bookings and trusted local professionals.</p><form className="kj-form" onSubmit={handleSubmit}>
     <Field label="Phone number" htmlFor="login-phone"><Input id="login-phone" type="tel" value={phone} onChange={(event) => setPhone(event.target.value)} placeholder="+234 812 345 6789" autoComplete="tel" required /></Field>
     <Button type="button" variant="outline" block onClick={handleSendOtp} disabled={sendingOtp || !phone.trim()}>{sendingOtp ? 'Sending…' : otpSent ? 'Resend OTP' : 'Send OTP'}</Button>
     {otpSent ? <><Field label="OTP code" htmlFor="login-otp"><Input id="login-otp" inputMode="numeric" value={otp} onChange={(event) => setOtp(event.target.value)} placeholder="123456" autoComplete="one-time-code" maxLength={6} required /></Field><Button type="submit" block disabled={loading}>{loading ? 'Signing in…' : 'Sign in'}</Button></> : null}

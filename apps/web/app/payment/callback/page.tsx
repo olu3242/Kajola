@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
@@ -38,10 +39,13 @@ export default function PaymentCallbackPage() {
       setState(needsRecovery ? 'recovery' : 'success');
       setMessage(needsRecovery
         ? 'Payment received. Your original slot is no longer available, but your money is protected. Choose an alternative or request a refund.'
-        : 'Payment confirmed! Your booking is confirmed.');
+        : reference.startsWith('tip_') ? 'Your tip was confirmed.' : 'Payment confirmed! Your booking is confirmed.');
       setTimeout(() => router.replace(`/dashboard/bookings/${bookingId}`), 2000);
     }
-    verify();
+    verify().catch(() => {
+      setState('failed');
+      setMessage('Verification is unavailable. Check the booking before trying another payment.');
+    });
   }, [router]);
 
   const bg = state === 'success' ? '#dcfce7' : state === 'recovery' ? '#fffbeb' : state === 'failed' ? '#fef2f2' : '#f8fafc';
@@ -56,7 +60,7 @@ export default function PaymentCallbackPage() {
         {state === 'failed'    && <div style={{ fontSize: 32 }}>❌</div>}
         <p style={{ color, marginTop: 12, fontWeight: 600, fontSize: 16 }} data-testid="payment-status">{message}</p>
         {state === 'failed' && (
-          <a href="/discovery" style={{ display: 'inline-block', marginTop: 16, color: '#2563eb' }}>Back to discovery</a>
+          <Link href="/discovery" style={{ display: 'inline-block', marginTop: 16, color: '#2563eb' }}>Back to discovery</Link>
         )}
       </div>
     </main>

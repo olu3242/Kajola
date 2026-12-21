@@ -1,10 +1,12 @@
 'use client';
 
+import { Reschedule } from './Reschedule';
+import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 
 type Booking = {
-  id: string; status: string; starts_at: string; ends_at: string;
+  id: string; provider_id: string; service_id: string; status: string; starts_at: string; ends_at: string;
   total_amount_kobo: number; deposit_amount_kobo: number;
   deposit_paid_at: string | null; service_name?: string; provider_name?: string;
   payment_ref?: string | null;
@@ -35,77 +37,87 @@ export default function BookingDetailPage() {
   const [tipped,   setTipped]   = useState(false);
   const [tipSkipped, setTipSkipped] = useState(false);
 
-  const loadBooking = useCallback(async function loadBooking() {
-    const res  = await fetch(`/api/bookings/${bookingId}`);
+  const applyBooking = useCallback((data: { booking: Booking & { reviewed?: boolean; confirmed_tip?: boolean } }) => {
+    setBooking(data.booking);
+    setReviewed(Boolean(data.booking.reviewed));
+    setTipped(Boolean(data.booking.confirmed_tip));
+    setError('');
+  }, []);
+
+  const loadBooking = useCallback(async () => {
+    const res = await fetch(`/api/bookings/${bookingId}`);
     const data = await res.json();
-    if (!res.ok) setError(data.error ?? 'Unable to load');
-    else setBooking(data.booking ?? null);
-    setLoading(false);
+    if (!res.ok || !data.booking) throw new Error(data.error ?? 'Booking unavailable');
+    return data;
   }, [bookingId]);
 
-  useEffect(() => { if (bookingId) loadBooking(); }, [bookingId, loadBooking]);
+  async function reload() {
+    try { applyBooking(await loadBooking()); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to reload'); }
+  }
+
+  useEffect(() => {
+    let active = true;
+    if (bookingId) loadBooking().then(data => { if (active) applyBooking(data); })
+      .catch(reason => { if (active) setError(reason.message ?? 'Unable to load'); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [bookingId, loadBooking, applyBooking]);
+
+  async function submit(path: string, payload?: Record<string, unknown>, method = 'POST') {
+    setSubmitting(true);
+    setError('');
+    try {
+      const res = await fetch(path, {
+        method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload ?? {}),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error ?? 'Could not save this change.');
+      return data;
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Check your connection and try again.');
+      return null;
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   async function cancelBooking() {
-    setSubmitting(true);
-    const res  = await fetch(`/api/bookings/${bookingId}/status`, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: 'cancelled' }),
-    });
-    const data = await res.json();
-    setSubmitting(false);
-    if (!res.ok) setError(data.error ?? 'Could not cancel');
-    else setBooking(data.booking);
+    if (await submit(`/api/bookings/${bookingId}/status`, { status: 'cancelled' }, 'PATCH')) await reload();
   }
 
   async function submitReview() {
-    setSubmitting(true);
-    const res  = await fetch('/api/reviews', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ booking_id: bookingId, rating, comment }),
-    });
-    const data = await res.json();
-    setSubmitting(false);
-    if (!res.ok) setError(data.error ?? 'Review failed');
-    else setReviewed(true);
+    if (await submit('/api/reviews', { booking_id: bookingId, rating, comment })) setReviewed(true);
   }
 
   async function submitTip() {
     const amount = customTip ? Math.round(Number(customTip) * 100) : tipKobo;
-    if (!amount || amount <= 0) { setError('Choose a tip amount or select No tip.'); return; }
-    setSubmitting(true);
-    const res  = await fetch('/api/gratuities', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ booking_id: bookingId, amount_kobo: amount }),
-    });
-    const data = await res.json();
-    setSubmitting(false);
-    if (!res.ok) setError(data.error ?? 'Tip failed');
-    else setTipped(true);
+    if (!amount || amount <= 0 || !Number.isSafeInteger(amount)) {
+      setError('Choose a tip amount or select No tip.');
+      return;
+    }
+    const data = await submit('/api/gratuities', { booking_id: bookingId, amount_kobo: amount });
+    if (!data) return;
+    if (data.authorization_url) window.location.assign(data.authorization_url);
+    else if (data.gratuity?.payment_status === 'CONFIRMED') setTipped(true);
+    else setError('Your tip is awaiting verification. Check your receipt before retrying.');
   }
 
-  async function rebook() {
+  function rebook() {
     if (!booking) return;
-    router.push(`/discovery/${booking.provider_name?.replace(/\s+/g, '-').toLowerCase()}`);
+    router.push(`/discovery/${booking.provider_id}/services/${booking.service_id}/slots`);
   }
 
   async function acceptAlternative(caseId: string, recommendationId: string) {
-    setSubmitting(true); setError('');
-    const res = await fetch(`/api/recovery/${caseId}/accept`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ recommendation_id: recommendationId }) });
-    const data = await res.json(); setSubmitting(false);
-    if (!res.ok) { setError(data.error ?? 'Alternative is no longer available.'); return; }
-    await loadBooking();
+    if (await submit(`/api/recovery/${caseId}/accept`, { recommendation_id: recommendationId })) await reload();
   }
 
   async function requestRefund(caseId: string) {
-    setSubmitting(true); setError('');
-    const res = await fetch(`/api/recovery/${caseId}/refund`, { method: 'POST' });
-    const data = await res.json(); setSubmitting(false);
-    if (!res.ok) { setError(data.error ?? 'Refund request could not be recorded.'); return; }
-    await loadBooking();
+    if (await submit(`/api/recovery/${caseId}/refund`)) await reload();
   }
 
   if (loading) return <main style={{ padding: 32 }}><p>Loading…</p></main>;
-  if (!booking) return <main style={{ padding: 32 }}><p style={{ color: '#b91c1c' }}>{error || 'Not found.'}</p><a href="/dashboard">Back</a></main>;
+  if (!booking) return <main style={{ padding: 32 }}><p style={{ color: '#b91c1c' }}>{error || 'Not found.'}</p><Link href="/dashboard">Back</Link></main>;
 
   const canCancel    = ['held', 'awaiting_payment', 'confirmed'].includes(booking.status);
   const isCompleted  = booking.status === 'completed';
@@ -113,13 +125,13 @@ export default function BookingDetailPage() {
 
   return (
     <main style={{ padding: 32, fontFamily: 'system-ui, sans-serif', maxWidth: 700, margin: '0 auto' }}>
-      <a href="/dashboard" style={{ color: '#2563eb', fontSize: 14 }}>← My bookings</a>
+      <Link href="/dashboard" style={{ color: '#2563eb', fontSize: 14 }}>← My bookings</Link>
 
       <h1 style={{ marginTop: 16 }}>{booking.service_name ?? 'Booking'}</h1>
 
       <div style={{ padding: 20, background: '#f8fafc', borderRadius: 10, border: '1px solid #E5E7EB', marginTop: 16 }}>
         <p><strong>Provider:</strong> {booking.provider_name}</p>
-        <p><strong>When:</strong> {new Date(booking.starts_at).toLocaleString('en-NG', { dateStyle: 'full', timeStyle: 'short' })}</p>
+        <p><strong>When:</strong> {new Date(booking.starts_at).toLocaleString('en-NG', { timeZone: 'Africa/Lagos', dateStyle: 'full', timeStyle: 'short' })}</p>
         <p><strong>Status:</strong> <span style={{ textTransform: 'capitalize', fontWeight: 600 }}>{booking.status.replace('_', ' ')}</span></p>
         <p><strong>Total:</strong> ₦{(booking.total_amount_kobo / 100).toLocaleString()}</p>
         <p><strong>Deposit:</strong> ₦{(booking.deposit_amount_kobo / 100).toLocaleString()} {depositPaid ? '✓ Paid' : '(not yet paid)'}</p>
@@ -146,7 +158,8 @@ export default function BookingDetailPage() {
             Cancel booking
           </button>
         )}
-        {(booking.balance_due_kobo ?? 0) > 0 && depositPaid && (
+        {booking.status === 'confirmed' && <Reschedule bookingId={booking.id} providerId={booking.provider_id} serviceId={booking.service_id} onChanged={reload} />}
+        {['confirmed', 'checked_in', 'in_progress', 'completed'].includes(booking.status) && (booking.balance_due_kobo ?? 0) > 0 && depositPaid && (
           <button onClick={() => router.push(`/booking/${bookingId}/pay`)} className="kj-btn kj-btn--primary">Pay remaining balance</button>
         )}
         {isCompleted && (

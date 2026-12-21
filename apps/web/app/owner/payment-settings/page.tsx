@@ -8,11 +8,14 @@ const methods: Array<[PaymentMethod, string]> = [['bank_transfer', 'Bank transfe
 
 export default function PaymentSettingsPage() {
   const [policy, setPolicy] = useState<CommercePolicy>(DEFAULT_COMMERCE_POLICY);
+  const [locked, setLocked] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [message, setMessage] = useState('');
 
   useEffect(() => {
-    fetch('/api/owner/payment-settings').then((res) => res.json()).then((data) => { if (data.policy) setPolicy(data.policy); }).finally(() => setLoaded(true));
+    fetch('/api/owner/payment-settings').then((res) => res.json()).then((data) => { if (data.policy) { setPolicy(data.policy); setLocked(Boolean(data.locked)); }
+      else { setMessage(data.error ?? 'Policy unavailable'); setLocked(true); }
+    }).catch(() => { setMessage('Policy unavailable'); setLocked(true); }).finally(() => setLoaded(true));
   }, []);
 
   const toggleMethod = (method: PaymentMethod) => setPolicy((current) => ({
@@ -30,8 +33,13 @@ export default function PaymentSettingsPage() {
   }
 
   return <AppShell persona="owner">
-    <section className="kj-page-heading"><span className="kj-eyebrow">Commerce controls</span><h1>Payment settings</h1><p>Choose how customers confirm appointments. Changes apply to new bookings and are versioned for auditability.</p></section>
-    {!loaded ? <div className="kj-state">Loading payment policy…</div> : <>
+    <section className="kj-page-heading"><span className="kj-eyebrow">Commerce controls</span><h1>Payment settings</h1><p>Payment terms are fixed when a customer reserves an appointment.</p></section>
+    {!loaded ? <div className="kj-state">Loading payment policy…</div> : locked ? <section className="kj-card">
+      {message ? <p role="alert">{message}</p> : <><h2>Fixed pilot policy</h2>
+        <p>Customers pay a 30% deposit through Paystack and the remaining balance at service.</p>
+        <p>Platform fee charged to the business {policy.platform_fee_bps / 100}%. Accepted methods include {policy.allowed_methods.map(value => value.replaceAll('_', ' ')).join(', ')}.</p>
+      </>}
+    </section> : <>
       <div className="kj-settings-grid">
         <section className="kj-card"><h2>Booking payment</h2>
           <label className="kj-field">Deposit policy<select value={policy.deposit.type} onChange={(event) => { const type = event.target.value; setPolicy((current) => ({ ...current, deposit: type === 'percentage' || type === 'optional' ? { type, percentage: 30 } : type === 'fixed' ? { type, amount_kobo: 500000 } : { type } as CommercePolicy['deposit'] })); }}><option value="none">No deposit</option><option value="fixed">Fixed deposit</option><option value="percentage">Percentage deposit</option><option value="full">Full payment</option><option value="optional">Optional deposit</option></select></label>

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { forwardToFunctionWithQuery } from '../_proxy';
 import { isLocalMode } from '@/lib/local-mode';
-import { getAvailableSlots } from '@/lib/local-handlers';
+import { getAvailableSlots, getProviderServices } from '@/lib/local-handlers';
 
 export async function GET(req: NextRequest) {
   if (isLocalMode) {
@@ -11,7 +11,8 @@ export async function GET(req: NextRequest) {
     if (!providerId || !serviceId) {
       return NextResponse.json({ error: 'provider_id and service_id are required' }, { status: 400 });
     }
-    const slots = getAvailableSlots(providerId, serviceId);
+    const price = getProviderServices(providerId).find(item => item.id === serviceId)?.price_kobo;
+    const slots = getAvailableSlots(providerId, serviceId).map(slot => ({ ...slot, price_kobo: price }));
     return NextResponse.json({ slots });
   }
   return forwardToFunctionWithQuery('booking_slots', req);
