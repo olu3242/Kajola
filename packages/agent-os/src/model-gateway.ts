@@ -20,7 +20,7 @@ export class ModelGateway {
   constructor(
     private apiKey:   string | undefined,
     private fallback: DeterministicFallback,
-    private modelId = 'claude-sonnet-5',
+    private modelId = 'claude-sonnet-5-6',
   ) {
     this.mode = apiKey ? 'live' : 'degraded';
   }

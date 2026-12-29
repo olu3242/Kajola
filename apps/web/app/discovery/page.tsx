@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { ConciergeWidget } from '@/components/ConciergeWidget';
 
 type Provider = {
   id: string;
@@ -100,6 +101,7 @@ export default function DiscoveryPage() {
           {providers.map((p) => <ProviderCard key={p.id} p={p} />)}
         </div>
       )}
+      <ConciergeWidget />
     </main>
   );
 }

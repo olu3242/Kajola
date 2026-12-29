@@ -45,7 +45,7 @@ export async function POST(req: NextRequest) {
     async start(controller) {
       try {
         const anthropicStream = client.messages.stream({
-          model: 'claude-opus-5',
+          model: 'claude-opus-5-6',
           max_tokens: 16000,
           system: skillMd,
           messages: [{ role: 'user', content: prompt.trim() }],
