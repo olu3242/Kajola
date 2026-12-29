@@ -1,0 +1,8 @@
+-- No-op migration: /api/agent/chat route added in AI-native PR
+--
+-- The new agent chat endpoint (apps/web/app/api/agent/chat/route.ts)
+-- does not read from or write to any database table. It uses:
+--   - Anthropic Claude API for agentic tool_use loops
+--   - In-memory store (apps/web/lib/store.ts) for ephemeral session state
+--
+-- No schema changes required.
