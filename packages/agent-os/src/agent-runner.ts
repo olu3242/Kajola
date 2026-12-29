@@ -107,8 +107,8 @@ Prohibited: ${def.prohibitedActions.join(', ')}.
 You must request human approval for any R3/R4 action.
 Return a JSON object as your final answer.`;
 
-    const messages = [
-      { role: 'user' as const, content: JSON.stringify(req.input) },
+    const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+      { role: 'user', content: JSON.stringify(req.input) },
     ];
 
     // Agentic loop — up to maxSteps

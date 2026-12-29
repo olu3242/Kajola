@@ -5,7 +5,7 @@ const base = {
   tenantScope: 'tenant' as const,
   memoryPolicy: 'conversation_and_preference',
   approvalPolicy: 'owner_required_for_r3',
-  modelPolicy:  'claude-sonnet-5',
+  modelPolicy:  'claude-sonnet-5-6',
   active:       true,
 };
 
