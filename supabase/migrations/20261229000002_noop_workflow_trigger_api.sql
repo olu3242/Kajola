@@ -1,0 +1,3 @@
+-- No-op migration: /api/workflow/trigger route added for Flow Trigger OS
+-- This endpoint processes DomainEvents in-memory and starts workflow runs.
+-- No schema changes required.
